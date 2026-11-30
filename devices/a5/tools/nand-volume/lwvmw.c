@@ -13,7 +13,7 @@
  *  4. fresh mount: both copies equal the plan, nothing to replay, and the
  *     partitions come out as planned.
  *
- * Nothing else is written.  A dry run stops after step 1.
+ * A dry run checks the plan. The 080100P dry run also checks writer startup.
  */
 #include "sftl.h"
 #include "sftl_port.h"
@@ -97,6 +97,18 @@ static int write_one(struct sftl *fs, u32 lba, const u8 *src, u8 *buf)
 	return 0;
 }
 
+#ifdef SFTL_080100P_WRITE
+static int refuse_erase(void *hw, unsigned int bank, unsigned int block)
+{
+	return -EROFS;
+}
+
+static int refuse_program(void *hw, const struct sftl_prog *pages, unsigned int n)
+{
+	return -EROFS;
+}
+#endif
+
 int lwvmw_run(const struct lwvmw_args *a)
 {
 	struct sftl_lwvm *lv = sftl_alloc(sizeof(*lv));
@@ -107,6 +119,19 @@ int lwvmw_run(const struct lwvmw_args *a)
 	bool need_backup, need_primary;
 	u32 i;
 	int ret;
+#ifdef SFTL_080100P_WRITE
+	struct lwvmw_args probe;
+	struct sftl_ops readonly_ops;
+
+	if (a->dry_run) {
+		readonly_ops = *a->ops;
+		readonly_ops.erase_block = refuse_erase;
+		readonly_ops.program = refuse_program;
+		probe = *a;
+		probe.ops = &readonly_ops;
+		a = &probe;
+	}
+#endif
 
 	if (!lv || !p || !b) {
 		ret = -ENOMEM;
@@ -158,6 +183,11 @@ int lwvmw_run(const struct lwvmw_args *a)
 		near[i] = fnv(p, SFTL_LBA_SIZE);
 	}
 	if (a->dry_run) {
+#ifdef SFTL_080100P_WRITE
+		ret = sftl_writer_start(fs, 1);
+		if (ret)
+			goto out;
+#endif
 		sftl_info("lwvmw: dry run: checks passed, nothing written");
 		goto out;
 	}

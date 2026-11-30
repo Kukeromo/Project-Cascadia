@@ -27,6 +27,28 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
 
+/* Out-of-tree tools including this core must use the kernel's layout too. */
+#if defined(__KERNEL__) && defined(CONFIG_APPLE_SFTL_080100P_READONLY)
+#ifndef SFTL_080100P_READONLY
+#define SFTL_080100P_READONLY 1
+#endif
+#ifndef SFTL_NO_WRITE
+#define SFTL_NO_WRITE 1
+#endif
+#endif
+
+#if defined(__KERNEL__) && defined(CONFIG_APPLE_SFTL_080100P_WRITE)
+#ifndef SFTL_080100P_WRITE
+#define SFTL_080100P_WRITE 1
+#endif
+#endif
+#if defined(SFTL_080100P_WRITE) && (defined(SFTL_080100P_READONLY) || defined(SFTL_NO_WRITE))
+#error "Incompatible 080100P NAND read-only and write profiles"
+#endif
+#if defined(SFTL_080100P_READONLY) || defined(SFTL_080100P_WRITE)
+#define SFTL_080100P_LAYOUT 1
+#endif
+
 #define SFTL_BANKS		4
 #define SFTL_BLOCKS		1064
 #define SFTL_MLC_PAGES		256
@@ -37,7 +59,14 @@ typedef uint64_t u64;
 #define SFTL_META_LBA		16u
 #define SFTL_META_PAGE		(SFTL_META_LBA * SFTL_LBAS_PER_PAGE)
 #define SFTL_LBAS_PER_SB	4096u
+#if defined(SFTL_080100P_READONLY) && !defined(SFTL_NO_WRITE)
+#error "The 080100P NAND read-only profile excludes writes"
+#endif
+#ifdef SFTL_080100P_LAYOUT
+#define SFTL_NUM_SB		1056u
+#else
 #define SFTL_NUM_SB		1055u
+#endif
 #define SFTL_TOTAL_LBAS		3906266u	/* reported + 16 hidden */
 #define SFTL_CTX_LBAS		56u	/* the fixed part: sections 1, 2, 3, 5, 6, 4 */
 #define SFTL_CTX_PAGES		14u

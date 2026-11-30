@@ -2,3 +2,14 @@
 # One-shot LwVM header writer: FTL core built in, links to apple_ppn at load.
 obj-m += ppn_lwvmw.o
 ccflags-y += -I$(src)/../../patches/files/drivers/mtd/nand/apple -I$(src)
+
+# Match the controller and the embedded FTL in this separately built module.
+ifeq ($(SFTL_080100P_WRITE),1)
+override CONFIG_APPLE_SFTL_080100P_WRITE := y
+endif
+ifeq ($(CONFIG_APPLE_SFTL_080100P_WRITE),y)
+ccflags-y += -DSFTL_080100P_WRITE
+endif
+ifneq ($(filter 1,$(SFTL_READONLY) $(SFTL_080100P_READONLY)),)
+$(error The NAND header writer cannot be built for a read-only profile)
+endif

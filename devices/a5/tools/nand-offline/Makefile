@@ -9,4 +9,18 @@ nandtest: $(SRCS) $(wildcard $(APPLE)/*.h) ../nand-rung3/rung3.h ../nand-rung4/r
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 
 clean:
-	rm -f nandtest
+	rm -f nandtest test-080100p-context test-080100p-writer
+
+test-080100p-context: test-080100p-context.c $(APPLE)/sftl_map.c $(APPLE)/sftl_mount.c $(APPLE)/sftl.h $(APPLE)/sftl_port.h
+	$(CC) $(CFLAGS) -DSFTL_NO_WRITE -DSFTL_080100P_READONLY -o $@ $(filter %.c,$^)
+
+.PHONY: check-080100p-context
+check-080100p-context: test-080100p-context
+	./test-080100p-context
+
+test-080100p-writer: test-080100p-writer.c $(APPLE)/sftl_map.c $(APPLE)/sftl_mount.c $(APPLE)/sftl_format.c $(APPLE)/sftl_write.c $(APPLE)/sftl.h $(APPLE)/sftl_port.h
+	$(CC) $(CFLAGS) -DSFTL_080100P_WRITE -o $@ $(filter %.c,$^)
+
+.PHONY: check-080100p-writer
+check-080100p-writer: test-080100p-writer
+	./test-080100p-writer

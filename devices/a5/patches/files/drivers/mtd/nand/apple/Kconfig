@@ -14,15 +14,32 @@ config APPLE_SFTL
 	  Exposes the iOS Swiss FTL and its LwVM volumes as block devices.
 	  Read-only unless enable_write and write_volume are set.
 
+config APPLE_SFTL_080100P_READONLY
+	bool "Read-only 080100P NAND layout (iPad mini 1)"
+	depends on APPLE_SFTL
+	help
+	  Select the measured 1056-superblock layout and SLC row addressing
+	  of the 080100P package. This build accepts only this package and
+	  excludes program, erase, and the FTL writer. Leave off for Hynix.
+
 config APPLE_SFTL_WRITE
 	bool "Program, erase and the FTL writer"
-	depends on APPLE_SFTL
+	depends on APPLE_SFTL && !APPLE_SFTL_080100P_READONLY
 	default y
 	help
 	  Builds the program and erase sequences and the FTL write path.
 	  Without it nothing in either driver can change the NAND.  With it,
 	  writing still needs apple_ppn.allow_write, apple_ftl.enable_write
 	  and apple_ftl.write_volume on the command line.
+
+config APPLE_SFTL_080100P_WRITE
+	bool "Experimental 080100P NAND writer (iPad mini 1)"
+	depends on APPLE_SFTL_WRITE
+	default n
+	help
+	  Select the 1056-superblock layout and the serialized writer for
+	  the 080100P package. The installer header writer must match this
+	  profile. Leave off for the Hynix package.
 
 config APPLE_PPN_FAULT_INJECT
 	bool "Test-only program and erase failure injection"

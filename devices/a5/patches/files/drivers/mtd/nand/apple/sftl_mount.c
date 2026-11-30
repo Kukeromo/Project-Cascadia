@@ -105,12 +105,18 @@ static int vfl_scan_log(struct sftl *fs, u32 bank, struct vfl_entry *log,
 				return ret;
 			if (st == SFTL_ST_ERASED)
 				break;
-			if (!status_ok(st) || fs->io_meta[0] != SFTL_MT_VFL)
+			if (!status_ok(st) || fs->io_meta[0] != SFTL_MT_VFL) {
+				sftl_warn("VFL bank %u block %u page %u: status %#x type %#x; expected a VFL log page or erased page",
+					  bank, block, k, st, fs->io_meta[0]);
 				return -EIO;
+			}
 			pos = ~sftl_get32(fs->io_meta + 4);
 			section = sftl_get16(fs->io_meta + 1);
-			if (pos >= VFL_MAX_LOG)
+			if (pos >= VFL_MAX_LOG) {
+				sftl_warn("VFL bank %u block %u page %u: log position %u exceeds array bound %u",
+					  bank, block, k, pos, VFL_MAX_LOG);
 				return -EIO;
+			}
 			log[pos].present = true;
 			log[pos].section = (u16)section;
 			log[pos].block_b = (u8)blk;
@@ -124,6 +130,8 @@ static int vfl_scan_log(struct sftl *fs, u32 bank, struct vfl_entry *log,
 				*pages_b = k + 1;
 		}
 	}
+	if (!have_header)
+		sftl_warn("VFL bank %u: neither log block contains a header", bank);
 	return have_header ? 0 : -ENOENT;
 }
 
@@ -140,12 +148,30 @@ static int vfl_read_tables(struct sftl *fs, u32 bank, struct vfl_entry *log,
 			log[hdr_pos].page, true, fs->io_data, fs->io_meta, &st);
 	if (ret)
 		return ret;
-	if (!status_ok(st))
+	if (!status_ok(st)) {
+		sftl_warn("VFL bank %u log header %u: reread status %#x", bank, hdr_pos, st);
 		return -EIO;
+	}
 	if (sftl_get32(fs->io_data) != 0xffffffffu ||
-	    sftl_get16(fs->io_data + 12) != SFTL_NUM_SB)
+	    sftl_get16(fs->io_data + 12) != SFTL_NUM_SB) {
+		sftl_warn("VFL bank %u header at block %u page %u pos %u: signature %#x, LBAs %u, format field %#x, superblock counts %u/%u (expected %u)",
+			  bank, log[hdr_pos].block_b ? VFL_BLOCK_B : VFL_BLOCK_A,
+			  log[hdr_pos].page, hdr_pos, sftl_get32(fs->io_data),
+			  sftl_get32(fs->io_data + 4), sftl_get32(fs->io_data + 8),
+			  sftl_get16(fs->io_data + 12), sftl_get16(fs->io_data + 14),
+			  SFTL_NUM_SB);
 		return -EIO;
+	}
 	fs->reported_lbas = sftl_get32(fs->io_data + 4);
+#ifdef SFTL_080100P_LAYOUT
+	if (fs->reported_lbas != SFTL_TOTAL_LBAS - 16 ||
+	    sftl_get16(fs->io_data + 14) != SFTL_NUM_SB) {
+		sftl_warn("080100P VFL bank %u header %u: reported capacity %u LBAs, second superblock count %u (expected %u/%u)",
+			  bank, hdr_pos, fs->reported_lbas, sftl_get16(fs->io_data + 14),
+			  SFTL_TOTAL_LBAS - 16, SFTL_NUM_SB);
+		return -ERANGE;
+	}
+#endif
 	for (n = 0; n < SFTL_BANKS; n++)
 		positions[n] = sftl_get32(fs->io_data + 0x200 + 32 * n);
 
@@ -154,16 +180,24 @@ static int vfl_read_tables(struct sftl *fs, u32 bank, struct vfl_entry *log,
 		u32 b;
 
 		if (pos >= VFL_MAX_LOG || !log[pos].present ||
-		    log[pos].section != n)
+		    log[pos].section != n) {
+			sftl_warn("VFL bank %u header %u: table %u points to log position %u, present=%u section=%#x",
+				  bank, hdr_pos, n, pos,
+				  pos < VFL_MAX_LOG && log[pos].present,
+				  pos < VFL_MAX_LOG && log[pos].present ? log[pos].section : 0xffffu);
 			return -EIO;
+		}
 		ret = read_page(fs, bank,
 				log[pos].block_b ? VFL_BLOCK_B : VFL_BLOCK_A,
 				log[pos].page, true, fs->io_data, fs->io_meta,
 				&st);
 		if (ret)
 			return ret;
-		if (!status_ok(st))
+		if (!status_ok(st)) {
+			sftl_warn("VFL bank %u header %u table %u pos %u: reread status %#x",
+				  bank, hdr_pos, n, pos, st);
 			return -EIO;
+		}
 		for (b = 0; b < SFTL_BLOCKS; b++)
 			fs->usage[n][b] = sftl_get16(fs->io_data + 2 * b);
 	}
@@ -247,6 +281,14 @@ int sftl_scan(struct sftl *fs)
 			continue;
 		}
 		pr->first_type = fs->io_meta[0];
+#ifdef SFTL_080100P_WRITE
+		/* An occupied page with erased-looking metadata is not a spare. */
+		if (pr->first_type == SFTL_MT_ERASED)
+			pr->first_type = 0;
+		if (pr->first_type == SFTL_MT_CONTEXT && fs->io_meta[1] == 1 &&
+		    fs->n_ctx == SFTL_MAX_CTX)
+			return -EOVERFLOW;
+#endif
 		pr->flags = fs->io_meta[1];
 		pr->first_weave = sftl_get48(fs->io_meta + 2);
 		if (pr->first_type == SFTL_MT_CONTEXT && pr->flags == 1 &&
@@ -271,8 +313,29 @@ static int tree_ingest(struct sftl *fs, const u8 *lba_img, u32 *cursor,
 
 		if (vba == 0xffffffffu)
 			break;
-		if (span == 0 || *cursor + span > fs->total_lbas)
+		if (span == 0 || *cursor > fs->total_lbas || span > fs->total_lbas - *cursor)
 			return -EIO;
+#ifdef SFTL_080100P_LAYOUT
+		if (vba != SFTL_UNMAPPED) {
+			u32 pos = vba, left = span;
+
+			while (left) {
+				u32 sb = sftl_sb_of(pos);
+				u32 off = pos % SFTL_LBAS_PER_SB;
+				u32 count = SFTL_LBAS_PER_SB - off;
+
+				if (count > left)
+					count = left;
+				if (sb >= SFTL_NUM_SB || off + count > sftl_capacity(fs, sb)) {
+					sftl_warn("tree at LBA %u: VBA %#x cannot hold run length %u",
+						  *cursor, vba, span);
+					return -EIO;
+				}
+				pos += count;
+				left -= count;
+			}
+		}
+#endif
 		for (j = 0; j < span; j++) {
 			int ret = sftl_map_set(&fs->map, *cursor + j,
 					       vba == SFTL_UNMAPPED ?
@@ -290,7 +353,7 @@ static int tree_ingest(struct sftl *fs, const u8 *lba_img, u32 *cursor,
 static int context_try(struct sftl *fs, u32 sb)
 {
 	u32 cursor = 0, runs = 0, used = 0;
-	u32 i;
+	u32 i, fixed_lbas = SFTL_CTX_LBAS;
 	u64 base = fs->probe[sb].first_weave;
 	u32 sec = 0, sec_idx = 0;
 	u8 *pagebuf;
@@ -312,13 +375,29 @@ static int context_try(struct sftl *fs, u32 sb)
 				i * SFTL_META_PAGE, &st);
 		if (ret)
 			goto out;
+#ifdef SFTL_080100P_LAYOUT
+		/* On the observed 080100P a compact context has 24 fixed LBAs
+		 * and 16 tree LBAs. All four following pages must be erased. */
+		if (i == 10 && st == SFTL_ST_ERASED)
+			fixed_lbas = 40;
+		if (fixed_lbas == 40) {
+			if (st == SFTL_ST_ERASED)
+				continue;
+			sftl_warn("context sb %u row %u: compact tree followed by non-erased page",
+				  sb, row);
+			ret = -EIO;
+			goto out;
+		}
+#endif
 		if (!status_ok(st)) {
+			sftl_warn("context sb %u row %u bank %u page %u: status %#x",
+				  sb, row, fs->shape[sb].bank[row % w], row / w, st);
 			ret = -EIO;
 			goto out;
 		}
 	}
 
-	for (i = 0; i < SFTL_CTX_LBAS; i++) {
+	for (i = 0; i < fixed_lbas; i++) {
 		const u8 *meta = pagebuf + SFTL_CTX_PAGES * SFTL_PAGE_SIZE +
 				 (i / 4) * SFTL_META_PAGE + (i % 4) * SFTL_META_LBA;
 
@@ -328,11 +407,24 @@ static int context_try(struct sftl *fs, u32 sb)
 		}
 		if (meta[0] != SFTL_MT_CONTEXT || meta[1] != ctx_layout[sec].flag ||
 		    sftl_get48(meta + 2) != base + i) {
+			sftl_warn("context sb %u slot %u: type %#x flag %u (expected %#x/%u) weave match=%u",
+				  sb, i, meta[0], meta[1], SFTL_MT_CONTEXT,
+				  ctx_layout[sec].flag, sftl_get48(meta + 2) == base + i);
 			ret = -EIO;
 			goto out;
 		}
 		sec_idx++;
 	}
+#ifdef SFTL_080100P_LAYOUT
+	if (sftl_get32(pagebuf) != 1 || sftl_get32(pagebuf + 4) != sb ||
+	    sftl_get32(pagebuf + SFTL_PAGE_SIZE - 4) != SFTL_NUM_SB) {
+		sftl_warn("context sb %u: base format=%u own sb=%u trailer=%u",
+			  sb, sftl_get32(pagebuf), sftl_get32(pagebuf + 4),
+			  sftl_get32(pagebuf + SFTL_PAGE_SIZE - 4));
+		ret = -EIO;
+		goto out;
+	}
+#endif
 
 	/* Stats section is LBAs 4..7 = page 1. */
 	memcpy(fs->stats, pagebuf + 1 * SFTL_PAGE_SIZE, SFTL_PAGE_SIZE);
@@ -377,6 +469,8 @@ static int context_try(struct sftl *fs, u32 sb)
 		u32 t, limit = sftl_capacity(fs, sb) - SFTL_CTX_TREE_VBA;
 		bool ended = false;
 
+		if (fixed_lbas < SFTL_CTX_LBAS)
+			limit = fixed_lbas - SFTL_CTX_TREE_VBA;
 		for (t = 0; t < limit; t++) {
 			const u8 *img;
 
@@ -405,13 +499,24 @@ static int context_try(struct sftl *fs, u32 sb)
 			}
 			/* Empty tree LBAs end the tree but still belong to the context. */
 			if (sftl_get32(img) == 0xffffffffu &&
-			    sftl_get32(img + 4) == 0xffffffffu)
+			    sftl_get32(img + 4) == 0xffffffffu) {
 				ended = true;
+			}
+#ifdef SFTL_080100P_LAYOUT
+			else if (ended) {
+				sftl_warn("context sb %u: tree entry %u follows empty padding", sb, t);
+				ret = -EIO;
+				goto out;
+			}
+#endif
 			if (ended)
 				continue;
 			ret = tree_ingest(fs, img, &cursor, &runs);
-			if (ret)
+			if (ret) {
+				sftl_warn("context sb %u tree entry %u: rejected at LBA %u of %u",
+					  sb, t, cursor, fs->total_lbas);
 				goto out;
+			}
 			used++;
 		}
 		fs->ctx_lbas = SFTL_CTX_TREE_VBA + t;
@@ -421,6 +526,14 @@ static int context_try(struct sftl *fs, u32 sb)
 			  sb, used, SFTL_TREE_LBAS);
 	if (cursor != fs->total_lbas)
 		sftl_info("context sb %u: tree covers %u LBAs of %u", sb, cursor, fs->total_lbas);
+#ifdef SFTL_080100P_LAYOUT
+	if (cursor != fs->total_lbas || !used) {
+		ret = -EIO;
+		goto out;
+	}
+	sftl_info("context sb %u: %u tree LBAs used of %u, covering all %u LBAs",
+		  sb, used, fs->ctx_lbas - SFTL_CTX_TREE_VBA, cursor);
+#endif
 
 	fs->ctx_sb = sb;
 	fs->ctx_weave = base;

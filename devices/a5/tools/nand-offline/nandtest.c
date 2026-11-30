@@ -448,7 +448,7 @@ static void golden_btoc_and_stats(struct sftl *fs, int *closed_out)
 				u32 bank, page, slot, s;
 				u8 st;
 
-				sftl_locate(fs, sftl_vba(sb, o), &bank, &page, &slot);
+				assert(sftl_locate(fs, sftl_vba(sb, o), &bank, &page, &slot));
 				assert(!fs->ops->read_page(fs->hw, bank, sb, page, false, data, meta, &st));
 				if (st != SFTL_ST_OK && st != SFTL_ST_REFRESH)
 					break;

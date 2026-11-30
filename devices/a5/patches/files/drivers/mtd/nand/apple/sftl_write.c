@@ -4,7 +4,17 @@
  * and reclaim.  See the spec sections 4.8 and 7.
  */
 #include "sftl.h"
+#ifdef SFTL_080100P_READONLY
+#error "The 080100P NAND profile does not include an FTL writer"
+#endif
 #include "sftl_port.h"
+
+#ifdef SFTL_080100P_WRITE
+/* On this package a failed operation has uncertain on-media effects. */
+#define SFTL_STOP_ON_MEDIA_ERROR 1
+#else
+#define SFTL_STOP_ON_MEDIA_ERROR 0
+#endif
 
 static int fail_wedge(struct sftl *fs, const char *why, int err)
 {
@@ -43,6 +53,12 @@ static void mark_bad(struct sftl *fs, u32 sb)
 	fs->wr->need_commit = true;
 }
 
+static bool spare_record(const struct sftl_sb_rec *r)
+{
+	return !r->valid &&
+	       (r->type == SFTL_SB_ERASED || r->type == SFTL_SB_AWAIT_ERASE);
+}
+
 static u32 spare_count(struct sftl *fs, bool four_banks)
 {
 	u32 sb, n = 0;
@@ -50,8 +66,7 @@ static u32 spare_count(struct sftl *fs, bool four_banks)
 	for (sb = 0; sb < SFTL_NUM_SB; sb++) {
 		const struct sftl_sb_rec *r = &fs->rec[sb];
 
-		if (r->type != SFTL_SB_ERASED &&
-		    !(r->type == SFTL_SB_AWAIT_ERASE && r->valid == 0))
+		if (!spare_record(r))
 			continue;
 		if (!fs->shape[sb].width || sb == fs->wr->fr.sb || erase_pending(fs, sb) ||
 		    sb_bad(fs, sb))
@@ -67,6 +82,8 @@ static int erase_sb(struct sftl *fs, u32 sb)
 {
 	u32 i;
 
+	if (sb >= SFTL_NUM_SB || !fs->shape[sb].width || fs->rec[sb].valid)
+		return fail_wedge(fs, "invalid erase target", -EIO);
 	if (fs->cache_valid && fs->cache_block == sb)
 		fs->cache_valid = false;
 	for (i = 0; i < fs->shape[sb].width; i++) {
@@ -98,8 +115,7 @@ static int take_spare(struct sftl *fs, bool four_banks)
 		for (sb = 0; sb < SFTL_NUM_SB; sb++) {
 			const struct sftl_sb_rec *r = &fs->rec[sb];
 
-			if (r->type != SFTL_SB_ERASED &&
-			    !(r->type == SFTL_SB_AWAIT_ERASE && r->valid == 0))
+			if (!spare_record(r))
 				continue;
 			if (!fs->shape[sb].width || sb == fs->wr->fr.sb ||
 			    erase_pending(fs, sb) || sb_bad(fs, sb))
@@ -116,6 +132,8 @@ static int take_spare(struct sftl *fs, bool four_banks)
 		ret = erase_sb(fs, best);
 		if (!ret)
 			return (int)best;
+		if (SFTL_STOP_ON_MEDIA_ERROR)
+			return fail_wedge(fs, "spare erase", ret);
 		sftl_warn("erase of sb %u failed (%d): not used in this session", best, ret);
 		mark_bad(fs, best);
 		if (++fs->wr->failures > SFTL_FAIL_MAX)
@@ -148,24 +166,32 @@ static u32 nb_for_entries(u32 entries)
 	return entries + 1 <= SFTL_PAGE_SIZE / 16 ? 4 : 8;
 }
 
-/* Would a page with up to 4 more entries still fit? */
+/* Closing also records a PAD run per 16 unused slots. Reserve their
+ * entries before accepting a fragmented page near the BTOC limit. */
 static bool frontier_has_room(const struct sftl_frontier *fr)
 {
 	u32 ents = fr->nent + SFTL_LBAS_PER_PAGE;
+	u32 used = fr->next + SFTL_LBAS_PER_PAGE + nb_for_entries(ents);
+	u32 padding;
 
-	if (ents + 1 > 2 * SFTL_PAGE_SIZE / 16)
+	if (used > fr->capacity)
 		return false;
-	return fr->next + SFTL_LBAS_PER_PAGE <= fr->capacity - nb_for_entries(ents);
+	padding = fr->capacity - used;
+	return ents + (padding + SFTL_PAD_RUN_MAX - 1) / SFTL_PAD_RUN_MAX + 1 <=
+	       2 * SFTL_PAGE_SIZE / 16;
 }
 
-static void remap(struct sftl *fs, u32 lba, u32 vba)
+static int remap(struct sftl *fs, u32 lba, u32 vba)
 {
 	u32 old = sftl_map_get(&fs->map, lba);
+	int ret = sftl_map_set(&fs->map, lba, vba);
 
+	if (ret)
+		return ret;
 	if (old != SFTL_UNMAPPED)
 		fs->rec[sftl_sb_of(old)].valid--;
-	sftl_map_set(&fs->map, lba, vba);
 	fs->rec[sftl_sb_of(vba)].valid++;
+	return 0;
 }
 
 static int frontier_fail(struct sftl *fs, const char *what, int err);
@@ -197,8 +223,11 @@ static int batch_flush(struct sftl *fs)
 		    memcmp(w->check_meta, p->meta, SFTL_META_PAGE))
 			return frontier_fail(fs, "verify", -EIO);
 	}
-	for (i = 0; i < w->pend_n; i++)
-		remap(fs, w->pend_lba[i], w->pend_vba[i]);
+	for (i = 0; i < w->pend_n; i++) {
+		ret = remap(fs, w->pend_lba[i], w->pend_vba[i]);
+		if (ret)
+			return fail_wedge(fs, "map update", ret);
+	}
 	w->pend_n = 0;
 	w->npages = 0;
 	w->dirty = true;
@@ -210,16 +239,20 @@ static u64 take_weave(struct sftl *fs)
 	return fs->next_weave++;
 }
 
-/* Start a page at the frontier; returns the batch index. */
-static unsigned int page_begin(struct sftl *fs)
+/* Start an aligned physical page at the frontier. */
+static int page_begin(struct sftl *fs, unsigned int *index)
 {
 	struct sftl_writer *w = fs->wr;
 	unsigned int idx = w->npages;
-	struct sftl_prog *p = &w->prog[idx];
-	u32 vba = sftl_vba(w->fr.sb, w->fr.next);
+	struct sftl_prog *p;
 	u32 bank, page, slot;
 
-	sftl_locate(fs, vba, &bank, &page, &slot);
+	if (idx >= SFTL_BATCH_PAGES || w->fr.sb >= SFTL_NUM_SB ||
+	    w->fr.next >= sftl_capacity(fs, w->fr.sb) ||
+	    !sftl_locate(fs, sftl_vba(w->fr.sb, w->fr.next), &bank, &page, &slot) ||
+	    slot || bank >= SFTL_BANKS || page >= SFTL_MLC_PAGES)
+		return fail_wedge(fs, "invalid data page address", -EIO);
+	p = &w->prog[idx];
 	p->bank = (u8)bank;
 	p->slc = false;
 	p->block = (u16)w->fr.sb;
@@ -227,7 +260,8 @@ static unsigned int page_begin(struct sftl *fs)
 	p->data = w->pool + idx * SFTL_PAGE_SIZE;
 	p->meta = w->meta_pool + idx * SFTL_META_PAGE;
 	w->npages++;
-	return idx;
+	*index = idx;
+	return 0;
 }
 
 /* Fill slot of the current page.  src == NULL with lba == PAD writes zeros. */
@@ -301,7 +335,9 @@ static int frontier_close(struct sftl *fs)
 			if (ret)
 				return ret;
 		}
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			return ret;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++)
 			slot_fill(fs, idx, s, SFTL_TOKEN_PAD, NULL, SFTL_MT_USER, 0, false);
 	}
@@ -313,6 +349,8 @@ static int frontier_close(struct sftl *fs)
 	nb = nb_for_entries(fr->nent);
 	if (nb == 4 && fr->next + 8 <= fr->capacity)
 		nb = 8;
+	if (fr->nent + 1 > nb * SFTL_LBA_SIZE / 16)
+		return fail_wedge(fs, "BTOC exceeds reserved space", -EIO);
 	sftl_btoc_build(w->entries, fr->nent, w->btoc_img, &nb, nb);
 	np = nb / SFTL_LBAS_PER_PAGE;
 	memset(metas, 0, sizeof(metas));
@@ -329,8 +367,11 @@ static int frontier_close(struct sftl *fs)
 	for (i = 0; i < np; i++) {
 		u32 bank, page, slot;
 
-		sftl_locate(fs, sftl_vba(sb, fr->capacity - nb + i * SFTL_LBAS_PER_PAGE),
-			    &bank, &page, &slot);
+		if (fr->capacity < nb || fr->capacity != sftl_capacity(fs, sb) ||
+		    !sftl_locate(fs, sftl_vba(sb, fr->capacity - nb + i * SFTL_LBAS_PER_PAGE),
+				 &bank, &page, &slot) ||
+		    slot || bank >= SFTL_BANKS || page >= SFTL_MLC_PAGES)
+			return fail_wedge(fs, "invalid BTOC address", -EIO);
 		prog[i].bank = (u8)bank;
 		prog[i].slc = false;
 		prog[i].block = (u16)sb;
@@ -387,9 +428,13 @@ static int ensure_room(struct sftl *fs)
 static int gc_move(struct sftl *fs, const u32 *list, u32 n);
 static int reclaim(struct sftl *fs);
 
-static int read_sibling(struct sftl *fs, u32 vba, u8 *buf, u8 *meta16)
+static int read_sibling(struct sftl *fs, u32 lba, u8 *buf, u8 *meta16)
 {
-	return sftl_read_vba(fs, vba, buf, meta16);
+	int ret = sftl_read_lba(fs, lba, buf, meta16);
+
+	if (!ret && meta16[0] != SFTL_MT_USER && meta16[0] != SFTL_MT_INTERNAL)
+		ret = -EIO;
+	return ret;
 }
 
 /* ---- keeping the tree inside its 32 LBAs -------------------------------- */
@@ -491,8 +536,11 @@ int sftl_context_write(struct sftl *fs, u32 sb)
 	u32 i, nlbas = 0, np;
 	int ret;
 
-	if (fs->shape[sb].width != SFTL_BANKS)
+	if (sb >= SFTL_NUM_SB || fs->shape[sb].width != SFTL_BANKS)
 		return -EINVAL;
+	for (i = 0; i < SFTL_BANKS; i++)
+		if (fs->shape[sb].bank[i] != i)
+			return fail_wedge(fs, "invalid context bank list", -EIO);
 	ret = sftl_ctx_build(fs, sb, weave, w->ctx_pages, metas, &nlbas);
 	if (ret)
 		return fail_wedge(fs, "context build", ret);
@@ -519,6 +567,8 @@ int sftl_context_write(struct sftl *fs, u32 sb)
 			ret = -EIO;
 	}
 	if (ret) {
+		if (SFTL_STOP_ON_MEDIA_ERROR)
+			return fail_wedge(fs, "context program or verification", ret);
 		/* The media failed, not the build: the caller may try another SB. */
 		sftl_warn("context on sb %u failed (%d)", sb, ret);
 		return -EAGAIN;
@@ -594,6 +644,8 @@ static int commit(struct sftl *fs)
 			return fail_wedge(fs, "new context queued for erase", -EIO);
 		ret = erase_sb(fs, w->pending_erase[i]);
 		if (ret) {
+			if (SFTL_STOP_ON_MEDIA_ERROR)
+				return fail_wedge(fs, "post-commit erase", ret);
 			/* It holds nothing valid already: give it up and go on. */
 			sftl_warn("erase of sb %u after commit failed (%d)",
 				  w->pending_erase[i], ret);
@@ -645,7 +697,7 @@ int sftl_writer_fence(struct sftl *fs, u32 sb, bool allow_commit)
 
 	if (!w)
 		return -EROFS;
-	if (sb >= SFTL_NUM_SB || fs->rec[sb].type != SFTL_SB_ERASED ||
+	if (sb >= SFTL_NUM_SB || fs->rec[sb].type != SFTL_SB_ERASED || fs->rec[sb].valid ||
 	    fs->shape[sb].width != SFTL_BANKS || w->fr.sb != SFTL_UNMAPPED)
 		return -EINVAL;
 	w->fenced = true;
@@ -691,7 +743,9 @@ static int gc_move(struct sftl *fs, const u32 *list, u32 n)
 		ret = ensure_room(fs);
 		if (ret)
 			return ret;
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			return ret;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++) {
 			u32 lba;
 
@@ -701,8 +755,7 @@ static int gc_move(struct sftl *fs, const u32 *list, u32 n)
 				continue;
 			}
 			lba = list[i++];
-			ret = read_sibling(fs, sftl_map_get(&fs->map, lba),
-					   w->check_data, meta);
+			ret = read_sibling(fs, lba, w->check_data, meta);
 			if (ret)
 				return fail_wedge(fs, "gc read", ret);
 			slot_fill(fs, idx, s, lba, w->check_data, meta[0],
@@ -728,7 +781,8 @@ static int frontier_fail(struct sftl *fs, const char *what, int err)
 	u32 *rl, *list;
 	int ret;
 
-	if (sb == SFTL_UNMAPPED || d >= SFTL_FAIL_DEPTH || ++w->failures > SFTL_FAIL_MAX)
+	if (SFTL_STOP_ON_MEDIA_ERROR || sb == SFTL_UNMAPPED ||
+	    d >= SFTL_FAIL_DEPTH || ++w->failures > SFTL_FAIL_MAX)
 		return fail_wedge(fs, what, err);
 	sftl_warn("%s failed on sb %u (%d): giving it up, moving its data", what, sb, err);
 	rd = w->rescue_data + (size_t)d * SFTL_RESCUE_LBAS * SFTL_LBA_SIZE;
@@ -774,7 +828,9 @@ static int frontier_fail(struct sftl *fs, const char *what, int err)
 		ret = ensure_room(fs);
 		if (ret)
 			goto out;
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			goto out;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++) {
 			const u8 *m = rm + (i + s) * SFTL_META_LBA;
 
@@ -941,7 +997,9 @@ int sftl_write(struct sftl *fs, u32 lba, u32 count, const u8 *src)
 		ret = ensure_room(fs);
 		if (ret)
 			return ret;
-		idx = page_begin(fs);
+		ret = page_begin(fs, &idx);
+		if (ret)
+			return ret;
 		for (s = 0; s < SFTL_LBAS_PER_PAGE; s++) {
 			u32 l = base + s;
 
@@ -958,7 +1016,7 @@ int sftl_write(struct sftl *fs, u32 lba, u32 count, const u8 *src)
 					slot_fill(fs, idx, s, SFTL_TOKEN_PAD, NULL,
 						  SFTL_MT_USER, 0, false);
 				} else {
-					ret = read_sibling(fs, vba, w->check_data, meta);
+					ret = read_sibling(fs, l, w->check_data, meta);
 					if (ret)
 						return fail_wedge(fs, "sibling read", ret);
 					slot_fill(fs, idx, s, l, w->check_data, meta[0],
@@ -995,11 +1053,14 @@ int sftl_erase_spare(struct sftl *fs, u32 sb)
 	    (r->type != SFTL_SB_ERASED && r->type != SFTL_SB_AWAIT_ERASE))
 		return -EINVAL;
 	ret = erase_sb(fs, sb);
+	if (ret && SFTL_STOP_ON_MEDIA_ERROR)
+		return fail_wedge(fs, "spare erase", ret);
 	if (ret)
 		mark_bad(fs, sb);
 	return ret;
 }
 
+#ifndef SFTL_080100P_WRITE
 /*
  * Spec 4.9 at mount: an open SB whose replay walk met a page that did not read
  * back (a program that failed or was cut off, by a crash or by anything else
@@ -1038,6 +1099,62 @@ static int give_up_torn(struct sftl *fs)
 	}
 	return 0;
 }
+#endif
+
+#ifdef SFTL_080100P_WRITE
+/* A read-only fallback to an older checkpoint can recover files. It cannot
+ * establish which blocks are spare for a new writer. */
+static int check_writer_view(const struct sftl *fs)
+{
+	u32 sb;
+	unsigned int contexts = 0;
+	bool found = false;
+
+	for (sb = 0; sb < SFTL_NUM_SB; sb++) {
+		const struct sftl_sb_probe *pr = &fs->probe[sb];
+
+		if (!fs->shape[sb].width)
+			continue;
+		if ((fs->torn[sb / 8] >> (sb % 8)) & 1)
+			goto uncertain;
+		switch (fs->rec[sb].type) {
+		case SFTL_SB_AWAIT_ERASE:
+		case SFTL_SB_CLOSED:
+		case SFTL_SB_OPEN:
+		case SFTL_SB_OPEN_ALT:
+		case SFTL_SB_CONTEXT:
+		case SFTL_SB_ERASED:
+			break;
+		default:
+			goto uncertain;
+		}
+		switch (pr->first_type) {
+		case SFTL_MT_CONTEXT:
+			if (pr->flags != 1 || pr->first_weave > fs->ctx_weave ||
+			    (pr->first_weave == fs->ctx_weave && sb != fs->ctx_sb))
+				goto uncertain;
+			if (sb == fs->ctx_sb && pr->first_weave == fs->ctx_weave)
+				found = true;
+			contexts++;
+			break;
+		case SFTL_MT_USER:
+		case SFTL_MT_INTERNAL:
+		case SFTL_MT_ERASED:
+			break;
+		default:
+			goto uncertain;
+		}
+	}
+	if (found && contexts == fs->n_ctx)
+		return 0;
+	sftl_err("incomplete checkpoint inventory; refusing to write");
+	return -EIO;
+
+uncertain:
+	sftl_err("sb %u: unknown or incomplete on-media state; refusing to write", sb);
+	return -EIO;
+}
+#endif
 
 /* Set up the writer: reconcile the SB array with what is on the media. */
 int sftl_writer_start(struct sftl *fs, unsigned int verify_every)
@@ -1047,6 +1164,12 @@ int sftl_writer_start(struct sftl *fs, unsigned int verify_every)
 	u32 sb;
 	int ret;
 
+#ifdef SFTL_080100P_WRITE
+	ret = check_writer_view(fs);
+	if (ret)
+		return ret;
+	verify_every = 1;
+#endif
 	if (fs->sig_bank >= SFTL_BANKS) {
 		sftl_err("no signature block in the VFL");
 		return -EINVAL;
@@ -1150,11 +1273,20 @@ int sftl_writer_start(struct sftl *fs, unsigned int verify_every)
 				r->btoc_flags = 0;
 			}
 		}
+		if (SFTL_STOP_ON_MEDIA_ERROR && r->valid &&
+		    (r->type == SFTL_SB_ERASED || r->type == SFTL_SB_AWAIT_ERASE ||
+		     r->type == SFTL_SB_CONTEXT)) {
+			sftl_err("sb %u: record type %u has %u mapped LBAs", sb, r->type, r->valid);
+			ret = -EIO;
+			goto fail;
+		}
 	}
 	w->dirty = false;
+#ifndef SFTL_080100P_WRITE
 	ret = give_up_torn(fs);
 	if (ret)
 		goto fail;
+#endif
 	return 0;
 fail:
 	sftl_writer_stop(fs);

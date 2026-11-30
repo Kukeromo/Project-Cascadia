@@ -2,18 +2,37 @@
 # Apple A5 PPN NAND controller and Swiss FTL.
 #
 # In the tree, CONFIG_APPLE_SFTL_WRITE selects the write path; as an external
-# module build it is on unless SFTL_READONLY=1.  The test-only failure
-# injection is CONFIG_APPLE_PPN_FAULT_INJECT in the tree, PPN_FAULT_INJECT=1
+# module build it is on unless SFTL_READONLY=1 or SFTL_080100P_READONLY=1.
+# The latter selects the 1056-superblock package throughout both drivers.
+# Failure injection is CONFIG_APPLE_PPN_FAULT_INJECT in the tree, PPN_FAULT_INJECT=1
 # for an external build; off by default in both.
 ifneq ($(KBUILD_EXTMOD),)
 CONFIG_APPLE_PPN := m
 CONFIG_APPLE_SFTL := m
-ifneq ($(SFTL_READONLY),1)
+ifeq ($(SFTL_080100P_READONLY),1)
+override CONFIG_APPLE_SFTL_080100P_READONLY := y
+endif
+ifeq ($(SFTL_080100P_WRITE),1)
+override CONFIG_APPLE_SFTL_080100P_WRITE := y
+endif
+ifeq ($(SFTL_READONLY),1)
+override CONFIG_APPLE_SFTL_WRITE := n
+else
 CONFIG_APPLE_SFTL_WRITE := y
 endif
 ifeq ($(PPN_FAULT_INJECT),1)
 ccflags-y += -DCONFIG_APPLE_PPN_FAULT_INJECT
 endif
+endif
+ifeq ($(CONFIG_APPLE_SFTL_080100P_READONLY),y)
+override CONFIG_APPLE_SFTL_WRITE := n
+ccflags-y += -DSFTL_080100P_READONLY
+endif
+ifeq ($(CONFIG_APPLE_SFTL_080100P_WRITE),y)
+ifneq ($(CONFIG_APPLE_SFTL_WRITE),y)
+$(error 080100P write profile requires the writer and conflicts with read-only builds)
+endif
+ccflags-y += -DSFTL_080100P_WRITE
 endif
 obj-$(CONFIG_APPLE_PPN) += apple_ppn.o
 obj-$(CONFIG_APPLE_SFTL) += apple_ftl.o

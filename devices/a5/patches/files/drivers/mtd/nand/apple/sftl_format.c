@@ -201,6 +201,12 @@ int sftl_ctx_build(struct sftl *fs, u32 sb, u64 weave, u8 *pages, u8 *metas,
 	if (ret)
 		return ret;
 	ntree = sftl_ctx_tree_lbas(used);
+#ifdef SFTL_080100P_WRITE
+	/* Keep the observed compact layout when the new map still fits.
+	 * Full contexts keep their regular minimum of 32 tree LBAs. */
+	if (fs->ctx_lbas == SFTL_CTX_TREE_VBA + 16 && used <= 16)
+		ntree = 16;
+#endif
 	for (i = used; i < ntree; i++) {
 		u8 *img = tree + (size_t)i * SFTL_LBA_SIZE;
 

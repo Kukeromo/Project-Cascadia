@@ -9,6 +9,10 @@ struct apple_ppn;
 struct sftl_prog;
 
 /* Grab the single bound controller, or NULL if none is bound. */
+/* An older installer embeds the Hynix FTL. It must not bind this writer. */
+#if defined(SFTL_080100P_WRITE) || defined(CONFIG_APPLE_SFTL_080100P_WRITE)
+#define apple_ppn_get apple_ppn_get_080100p_v1
+#endif
 struct apple_ppn *apple_ppn_get(void);
 void apple_ppn_put(struct apple_ppn *ppn);
 

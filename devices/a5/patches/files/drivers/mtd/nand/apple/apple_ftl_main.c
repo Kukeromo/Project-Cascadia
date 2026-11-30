@@ -183,7 +183,14 @@ static blk_status_t ftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 	blk_mq_start_request(rq);
 
 	if (req_op(rq) == REQ_OP_FLUSH) {
-		blk_mq_end_request(rq, BLK_STS_OK);
+#ifdef SFTL_080100P_WRITE
+		if (d->writable) {
+			mutex_lock(&in->lock);
+			ret = in->going ? -ENODEV : sftl_checkpoint(&in->fs);
+			mutex_unlock(&in->lock);
+		}
+#endif
+		blk_mq_end_request(rq, ret ? BLK_STS_IOERR : BLK_STS_OK);
 		return BLK_STS_OK;
 	}
 	if (req_op(rq) != REQ_OP_READ && req_op(rq) != REQ_OP_WRITE) {
@@ -266,6 +273,11 @@ static int create_disk(struct ftl_instance *in, u32 part, u32 nlbas, bool writab
 	struct gendisk *gd;
 	int ret;
 
+#ifdef SFTL_080100P_WRITE
+	/* Let the block layer turn filesystem barriers/FUA into flush requests. */
+	if (writable)
+		lim.features |= BLK_FEAT_WRITE_CACHE;
+#endif
 	gd = blk_mq_alloc_disk(&in->tag_set, &lim, d);
 	if (IS_ERR(gd))
 		return PTR_ERR(gd);

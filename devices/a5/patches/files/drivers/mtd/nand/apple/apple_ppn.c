@@ -103,6 +103,7 @@
 #define ST_FAIL			0x01
 
 #define FEAT_FIRMWARE		0x9080
+#define FIRMWARE_BYTES		16
 #define FEAT_BAD_BLOCK		0x84
 #define FEAT_POWER_STATE	0x0180
 #define POWER_STATE_ASYNC	2
@@ -185,6 +186,10 @@ struct apple_ppn {
 	struct ppn_bus bus[NBUS];
 	struct mutex lock;
 	bool gone;
+#ifdef SFTL_080100P_WRITE
+	bool write_halted;	/* An uncertain write forbids any further write until reprobe. */
+#endif
+	unsigned int slc_row_bit;	/* selected from qualified package geometry */
 };
 
 static struct apple_ppn *ppn_singleton;
@@ -464,6 +469,7 @@ static int tx_unit(const struct ppn_bus *b, const u8 *data, const u8 *meta)
 	return wait_tx_done(b);
 }
 
+#ifndef SFTL_080100P_WRITE
 static unsigned int tx_shape;
 module_param(tx_shape, uint, 0644);
 MODULE_PARM_DESC(tx_shape, "Page transmit: 0 = one start per 4112-byte unit, 1 = bursts of up to 1024 bytes");
@@ -484,6 +490,8 @@ static int tx_unit_bursts(const struct ppn_bus *b, const u8 *data, const u8 *met
 	return ret;
 }
 
+#endif
+
 static int tx_page(const struct ppn_bus *b, const u8 *data, const u8 *meta)
 {
 	unsigned int u;
@@ -492,15 +500,20 @@ static int tx_page(const struct ppn_bus *b, const u8 *data, const u8 *meta)
 	for (u = 0; !ret && u < SFTL_LBAS_PER_PAGE; u++) {
 		const u8 *d = data + u * SFTL_LBA_SIZE, *m = meta + u * SFTL_META_LBA;
 
+#ifdef SFTL_080100P_WRITE
+		ret = tx_unit(b, d, m);
+#else
 		ret = tx_shape ? tx_unit_bursts(b, d, m) : tx_unit(b, d, m);
+#endif
 	}
 	return ret;
 }
 #endif
 
-static u32 make_row(unsigned int cau, unsigned int block, unsigned int page, bool slc)
+static u32 make_row(const struct apple_ppn *p, unsigned int cau, unsigned int block,
+		    unsigned int page, bool slc)
 {
-	return page | block << 8 | cau << 19 | (slc ? BIT(23) : 0);
+	return page | block << 8 | cau << 19 | (slc ? BIT(p->slc_row_bit) : 0);
 }
 
 static int nand_reset(const struct ppn_bus *b)
@@ -649,19 +662,74 @@ static int check_params(struct apple_ppn *p, const u8 *buf)
 }
 
 /*
+ * make_row() uses fixed shifts, so equal page and block counts alone do not
+ * guarantee compatible addresses. These are the 080100P parameter fields
+ * reported on both buses of the iPad2,5.
+ */
+static bool has_080100p_params(const u8 *params)
+{
+	return get_unaligned_le32(params + 0x14) == 1 && /* CAU bits */
+	       get_unaligned_le32(params + 0x1c) == 11 && /* block bits */
+	       get_unaligned_le32(params + 0x28) == 8 && /* page bits */
+	       get_unaligned_le32(params + 0x2c) == 1 && /* bits-per-cell address bits */
+	       get_unaligned_le32(params + 0x30) == 2 && /* default bits per cell */
+	       get_unaligned_le32(params + 0x38) == 1 &&
+	       get_unaligned_le32(params + 0x3c) == 16 &&
+	       get_unaligned_le32(params + 0x40) == 4;
+}
+
+static int select_package(struct apple_ppn *p, const u8 fw[NBUS][FIRMWARE_BYTES],
+			  bool geometry_matches)
+{
+	static const u8 fw_080100p[FIRMWARE_BYTES] = "080100P";
+
+	if (memcmp(fw[0], fw[1], FIRMWARE_BYTES)) {
+		dev_err(p->dev, "different firmware on the two PPN buses: %*ph / %*ph\n",
+			FIRMWARE_BYTES, fw[0], FIRMWARE_BYTES, fw[1]);
+		return -ENODEV;
+	}
+	if (!memcmp(fw[0], "040472P_HYNIX_B_", FIRMWARE_BYTES)) {
+#ifdef SFTL_080100P_LAYOUT
+		dev_err(p->dev, "Hynix requires the 1055-superblock build\n");
+		return -ENODEV;
+#else
+		p->slc_row_bit = 23;
+		return 0;
+#endif
+	}
+	if (!memcmp(fw[0], fw_080100p, FIRMWARE_BYTES)) {
+#ifdef SFTL_080100P_LAYOUT
+		if (!geometry_matches) {
+			dev_err(p->dev, "080100P: unexpected ID or geometry\n");
+			return -ENODEV;
+		}
+		/* Page + block + CAU address fields occupy 8 + 11 + 1 bits. */
+		p->slc_row_bit = 20;
+		return 0;
+#else
+		dev_err(p->dev, "080100P requires a 1056-superblock build\n");
+		return -ENODEV;
+#endif
+	}
+	dev_err(p->dev, "firmware %*ph not tested, refusing\n", FIRMWARE_BYTES, fw[0]);
+	return -ENODEV;
+}
+
+/*
  * Full bring-up of both buses, used at probe and to recover from a general
  * error.  The order is the one that works on this package; only the populated
  * chip enable of each bus is touched.
  */
 static int ppn_bringup(struct apple_ppn *p)
 {
-	u8 *buf;
-	u8 fw[16], bbt[BAD_BLOCK_BYTES], id[8];
+	u8 *params;
+	u8 fw[NBUS][FIRMWARE_BYTES], bbt[BAD_BLOCK_BYTES], id[8];
+	bool geometry_matches = true;
 	unsigned int n, c;
 	int ret;
 
-	buf = kmalloc(512, GFP_KERNEL);
-	if (!buf)
+	params = kmalloc(NBUS * 512, GFP_KERNEL);
+	if (!params)
 		return -ENOMEM;
 
 	for (n = 0; n < NBUS; n++) {
@@ -690,13 +758,23 @@ static int ppn_bringup(struct apple_ppn *p)
 			ret = ret ? ret : -ENODEV;
 			goto out;
 		}
+		geometry_matches &= id[6] == 0 && id[7] == 0;
 	}
 
-	ret = read_params(&p->bus[0], buf);
-	if (!ret)
-		ret = check_params(p, buf);
-	if (ret)
-		goto out;
+	for (n = 0; n < NBUS; n++) {
+		u8 *buf = params + n * 512;
+
+		ret = read_params(&p->bus[n], buf);
+		if (!ret)
+			ret = check_params(p, buf);
+		if (ret)
+			goto out;
+		geometry_matches &= has_080100p_params(buf);
+	}
+#ifdef SFTL_080100P_WRITE
+	/* Match the hardware qualification: full signature and identical parameter pages. */
+	geometry_matches &= !params[15] && !memcmp(params, params + 512, 512);
+#endif
 
 	for (n = 0; n < NBUS; n++) {
 		ret = set_feature(&p->bus[n], FEAT_POWER_STATE, POWER_STATE_ASYNC);
@@ -711,14 +789,14 @@ static int ppn_bringup(struct apple_ppn *p)
 		wr(&p->bus[n], C_IF_CTRL, IF_CTRL_TIMING);
 	}
 
-	ret = get_feature(&p->bus[0], FEAT_FIRMWARE, fw, sizeof(fw));
+	for (n = 0; n < NBUS; n++) {
+		ret = get_feature(&p->bus[n], FEAT_FIRMWARE, fw[n], sizeof(fw[n]));
+		if (ret)
+			goto out;
+	}
+	ret = select_package(p, fw, geometry_matches);
 	if (ret)
 		goto out;
-	if (memcmp(fw, "040472P_HYNIX_B_", 16)) {
-		dev_err(p->dev, "firmware %*ph not tested, refusing\n", 16, fw);
-		ret = -ENODEV;
-		goto out;
-	}
 
 	/* The bad-block tables are not used, but are always read here. */
 	for (n = 0; n < NBUS; n++) {
@@ -731,7 +809,7 @@ static int ppn_bringup(struct apple_ppn *p)
 		}
 	}
 out:
-	kfree(buf);
+	kfree(params);
 	return ret;
 }
 
@@ -745,7 +823,7 @@ static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int b
 	bus_soft_reset(b);
 	ce_select(b);
 	clear_events(b);
-	ret = cmd_read_full(b, make_row(bank >> 1, block, page, slc));
+	ret = cmd_read_full(b, make_row(p, bank >> 1, block, page, slc));
 	if (!ret)
 		ret = op_status(b, &st);
 	if (ret)
@@ -812,28 +890,60 @@ int apple_ppn_program(struct apple_ppn *p, const struct sftl_prog *pages, unsign
 EXPORT_SYMBOL_GPL(apple_ppn_program);
 
 #else
+#ifdef SFTL_080100P_WRITE
+/* Blocks above the mapped superblocks belong to the reserved physical tail. */
+static bool mapped_080100p_block(unsigned int bank, unsigned int block)
+{
+	return bank < SFTL_BANKS && block < SFTL_NUM_SB;
+}
+
+static void halt_080100p_writes(struct apple_ppn *p, const char *op,
+				unsigned int bank, unsigned int block, unsigned int page,
+				int ret, u8 status)
+{
+	WRITE_ONCE(p->write_halted, true);
+	dev_err(p->dev, "%s bank %u block %u page %u: ret %d status %#x; further writes disabled\n",
+		op, bank, block, page, ret, status);
+}
+#endif
+
 int apple_ppn_erase(struct apple_ppn *p, unsigned int bank, unsigned int block)
 {
 	const struct ppn_bus *b = &p->bus[bank & 1];
-	u8 st;
+	u8 st = 0;
 	int ret;
 
 	if (!allow_write)
 		return -EPERM;
+#ifdef SFTL_080100P_WRITE
+	if (!mapped_080100p_block(bank, block))
+		return -EINVAL;
+#else
 	if (inject_erase_now()) {
 		dev_warn(p->dev, "erase bank %u block %u: injected failure\n", bank, block);
 		return -EIO;
 	}
+#endif
 	mutex_lock(&p->lock);
 	if (p->gone) {
 		ret = -ENODEV;
 		goto out;
 	}
+#ifdef SFTL_080100P_WRITE
+	if (p->write_halted) {
+		ret = -EROFS;
+		goto out;
+	}
+	if (inject_erase_now()) {
+		ret = -EIO;
+		goto failed;
+	}
+#endif
 	bus_soft_reset(b);
 	ce_select(b);
 	clear_events(b);
 	ret = cmd_addr_cmd(b, OP_ERASE, OP_ERASE_CONFIRM,
-			   make_row(bank >> 1, block, 0, false), ROW_ADDR_BYTES);
+			   make_row(p, bank >> 1, block, 0, false), ROW_ADDR_BYTES);
 	if (!ret)
 		ret = cmd_only(b, OP_STATUS_WAIT);
 	if (!ret)
@@ -848,21 +958,27 @@ int apple_ppn_erase(struct apple_ppn *p, unsigned int bank, unsigned int block)
 		dev_err(p->dev, "erase bank %u block %u status %#x\n", bank, block, st);
 		ret = -EIO;
 	}
+#ifdef SFTL_080100P_WRITE
+failed:
+	if (ret)
+		halt_080100p_writes(p, "erase", bank, block, 0, ret, st);
+#endif
 out:
 	mutex_unlock(&p->lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_ppn_erase);
 
-/* Issue a program on the bus up to its confirm, then arm the status poll. */
-static int program_start(const struct ppn_bus *b, const struct sftl_prog *pg)
+/* Issue a single page program and select its ready status. */
+static int program_issue(struct apple_ppn *p, const struct sftl_prog *pg)
 {
+	const struct ppn_bus *b = &p->bus[pg->bank & 1];
 	int ret;
 
 	bus_soft_reset(b);
 	ce_select(b);
 	clear_events(b);
-	ret = cmd_addr(b, OP_PROGRAM, make_row(pg->bank >> 1, pg->block, pg->page, pg->slc),
+	ret = cmd_addr(b, OP_PROGRAM, make_row(p, pg->bank >> 1, pg->block, pg->page, pg->slc),
 		       ROW_ADDR_BYTES);
 	if (ret)
 		return ret;
@@ -872,12 +988,58 @@ static int program_start(const struct ppn_bus *b, const struct sftl_prog *pg)
 		ret = cmd_only(b, OP_PROG_CONFIRM);
 	if (!ret)
 		ret = cmd_only(b, OP_STATUS_WAIT);
-	if (ret)
-		return ret;
-	poll_start(b);
-	return 0;
+	return ret;
 }
 
+#ifdef SFTL_080100P_WRITE
+/* A batch is a sequence of complete page transactions in caller order. */
+int apple_ppn_program(struct apple_ppn *p, const struct sftl_prog *pages, unsigned int n)
+{
+	unsigned int i;
+	int ret = 0;
+
+	if (!allow_write)
+		return -EPERM;
+	if (!pages && n)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		const struct sftl_prog *pg = &pages[i];
+
+		if (!mapped_080100p_block(pg->bank, pg->block) || pg->slc ||
+		    pg->page >= SFTL_MLC_PAGES || !pg->data || !pg->meta)
+			return -EINVAL;
+	}
+
+	mutex_lock(&p->lock);
+	if (p->gone)
+		ret = -ENODEV;
+	else if (p->write_halted)
+		ret = -EROFS;
+	for (i = 0; !ret && i < n; i++) {
+		const struct sftl_prog *pg = &pages[i];
+		const struct ppn_bus *b = &p->bus[pg->bank & 1];
+		int injected = inject_program_now();
+		u8 st = 0;
+
+		if (injected == 1) {
+			ret = -EIO;
+		} else {
+			ret = program_issue(p, pg);
+			if (!ret)
+				ret = poll_wait(b, WAIT_STATUS_US, &st);
+			ce_deselect(b);
+			bus_soft_reset(b);
+			if (!ret && (injected == 2 || !(st & ST_READY) ||
+				     (st & (ST_GENERAL_ERR | ST_FAIL))))
+				ret = -EIO;
+		}
+		if (ret)
+			halt_080100p_writes(p, "program", pg->bank, pg->block, pg->page, ret, st);
+	}
+	mutex_unlock(&p->lock);
+	return ret;
+}
+#else
 /*
  * Program a batch.  Pages are programmed one per CE at a time; the two buses
  * overlap, which is what gives the write speed.
@@ -953,11 +1115,12 @@ int apple_ppn_program(struct apple_ppn *p, const struct sftl_prog *pages, unsign
 				}
 				if (ret)
 					break;
-				ret = program_start(b, &pages[k]);
+				ret = program_issue(p, &pages[k]);
 				if (ret) {
 					dev_err(p->dev, "program start bus %u: %d\n", i, ret);
 					break;
 				}
+				poll_start(b);
 				busy[i] = &pages[k];
 				started[i] = ktime_get();
 				next[i]++;
@@ -983,12 +1146,19 @@ out:
 	mutex_unlock(&p->lock);
 	return ret;
 }
+#endif
 EXPORT_SYMBOL_GPL(apple_ppn_program);
 #endif
 
 bool apple_ppn_write_allowed(struct apple_ppn *p)
 {
+#ifdef SFTL_NO_WRITE
+	return false;
+#elif defined(SFTL_080100P_WRITE)
+	return allow_write && !READ_ONCE(p->write_halted);
+#else
 	return allow_write;
+#endif
 }
 EXPORT_SYMBOL_GPL(apple_ppn_write_allowed);
 
@@ -1005,7 +1175,11 @@ struct apple_ppn *apple_ppn_get(void)
 	mutex_unlock(&ppn_global_lock);
 	return p;
 }
+#ifdef SFTL_080100P_WRITE
+EXPORT_SYMBOL_GPL(apple_ppn_get_080100p_v1);
+#else
 EXPORT_SYMBOL_GPL(apple_ppn_get);
+#endif
 
 void apple_ppn_put(struct apple_ppn *p)
 {
@@ -1052,7 +1226,7 @@ static int apple_ppn_probe(struct platform_device *pdev)
 	mutex_unlock(&ppn_global_lock);
 	platform_set_drvdata(pdev, p);
 	dev_info(dev, "PPN controller ready (PIO%s)\n",
-		 allow_write ? ", program/erase enabled" : ", read-only");
+		 apple_ppn_write_allowed(p) ? ", program/erase enabled" : ", read-only");
 	return 0;
 }
 
