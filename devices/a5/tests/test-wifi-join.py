@@ -19,7 +19,12 @@ case "${0##*/}" in
     wpa_supplicant)
         [ ! -f fail-wpa ] || exit 1
         echo "$$" >run/wifi/wpa.pid ;;
-    wpa_cli) echo wpa_state=SCANNING ;;
+    wpa_cli)
+        case "$*" in
+            *reconfigure) echo reload >>events
+                if [ -f fail-reload ]; then echo FAIL; else echo OK; fi ;;
+            *) echo wpa_state=SCANNING ;;
+        esac ;;
     wpa_passphrase) printf 'psk=%064d\n' 0 ;;
     iw)
         [ "$3" = link ] || exit 0
@@ -53,7 +58,8 @@ class Wifi(unittest.TestCase):
         for folder in ("etc/wifi/networks", "sys/class/net/wlan0", "bin",
                        "sys/bus/platform/drivers/ehci-platform"):
             (self.root / folder).mkdir(parents=True)
-        (self.root / "etc/wifi/networks/6578616d706c65.conf").write_text("# ssid: example\n")
+        (self.root / "etc/wifi/networks/6578616d706c65.conf").write_text(
+            "# ssid: example\nnetwork={\n\tssid=6578616d706c65\n\tkey_mgmt=NONE\n}\n")
         commands = ("iw", "ip", "setsid", "wpa_supplicant", "wpa_cli",
                     "wpa_passphrase", "sleep",
                     "kill", "pkill", "cascadia-board")
@@ -145,6 +151,50 @@ class Wifi(unittest.TestCase):
         saved = self.root / "etc/wifi/networks/64656d6f.conf"
         self.assertIn("key_mgmt=WPA-PSK", saved.read_text())
         self.assertEqual(list((self.root / "run/wifi").glob("new.*.conf")), [])
+
+    def test_forget_pending_join(self):
+        starts = self.replace_waiting_join(["connect", "demo", "mock-only"], ["forget", "demo"])
+        self.assertEqual(starts, 0)
+        self.assertFalse((self.root / "etc/wifi/networks/64656d6f.conf").exists())
+        self.assertFalse((self.root / "run/wifi/wpa.pid").exists())
+        self.assertEqual((self.root / "run/wifi/wpa_supplicant.conf").read_text(),
+                         "ctrl_interface=./run/wifi/ctrl\n")
+
+    def test_forget_unrelated_preserves_join(self):
+        self.command("connect", "demo", code=1)
+        live = self.root / "run/wifi/wpa_supplicant.conf"
+        before = live.read_bytes(), self.events()
+        self.command("forget", "example")
+        self.assertEqual((live.read_bytes(), self.events()), before)
+
+    def test_forget_one_of_many(self):
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                (self.root / "joined").touch()
+                self.command("connect", "demo", "mock-only")
+                self.command("up")
+                live = self.root / "run/wifi/wpa_supplicant.conf"
+                self.assertIn("psk=", live.read_text())
+                if failed:
+                    (self.root / "fail-reload").touch()
+                previous = self.events()
+                output = self.command("forget", "demo")
+                updates = self.events()[len(previous):]
+                self.assertEqual(updates[0], "reload")
+                self.assertNotIn("psk=", output)
+                self.assertNotIn("psk=", live.read_text())
+                self.assertNotIn("demo", live.read_text())
+                self.assertIn("ssid=6578616d706c65", live.read_text())
+                self.assertEqual(live.stat().st_mode & 0o077, 0)
+                for pid in ("wpa.pid", "udhcpc.pid"):
+                    self.assertEqual((self.root / "run/wifi" / pid).exists(), not failed)
+
+    def test_repeated_ssid(self):
+        name = "abcd" * 8
+        self.command("connect", name, code=1)
+        self.assertTrue((self.root / "etc/wifi/networks" / (name.encode().hex() + ".conf")).exists())
+        self.command("forget", name)
+        self.assertFalse((self.root / "run/wifi/wpa.pid").exists())
 
     def test_reset_replaces_the_background_client(self):
         self.command("up", code=1)

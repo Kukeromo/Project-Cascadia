@@ -32,7 +32,7 @@ die()  { printf 'wifi: %s\n' "$*" >&2; exit 1; }
 # EHCI).  The iPad 2's BCM4329 sits on SDIO, where brcmfmac and the MMC core
 # do the bring-up themselves; only the join part of this applies there.
 BOARD=$(cascadia-board 2>/dev/null || echo unknown)
-hexof() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+hexof() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
 
 need_tools() {
     command -v iw >/dev/null 2>&1 && command -v wpa_supplicant >/dev/null 2>&1 && return 0
@@ -143,11 +143,37 @@ network_block() {
     printf '}\n'
 }
 
+# The live client can still join a forgotten network, even before DHCP
+# starts. Under join.lock, remove its whole block (including the PSK) from
+# the exact set passed to this supplicant. Leave unrelated joins alone.
+forget_live() {
+    [ -f "$CONF" ] || return 0
+    grep -q "^[[:space:]]*ssid=$1$" "$CONF" || return 0
+    tmp="$CONF.$$"
+    trap 'rm -f "$tmp"' EXIT
+    (umask 077; awk -v target="ssid=$1" '
+        NR == 1 { print; next }
+        { block = block $0 "\n" }
+        $1 == target { skip = 1 }
+        /^}$/ {
+            if (!skip) printf "%s", block
+            block = ""; skip = 0
+        }
+    ' "$CONF" >"$tmp") && mv "$tmp" "$CONF" || die "cannot update the active network list"
+    [ -s "$RUN/wpa.pid" ] || return 0
+    if grep -q '^network={' "$CONF" &&
+       reply=$(wpa_cli -p "$RUN/ctrl" -i "$IF" reconfigure 2>/dev/null) && [ "$reply" = OK ]; then
+        return 0
+    fi
+    # Last network or reload failed. Invalidate the waiting join as well.
+    stop
+}
+
+# Caller holds join.lock while selecting profiles and starting the daemon.
 # start [--remember DEST] FILE... -- wpa_supplicant on these networks, then DHCP
 start() {
     remember=
     if [ "$1" = --remember ]; then remember=$2; shift 2; fi
-    lock_join
     (umask 077; { echo "ctrl_interface=$RUN/ctrl"; cat "$@"; } > $CONF) || die "cannot write $CONF"
     stop
     wpa_supplicant -B -i $IF -c $CONF -P $RUN/wpa.pid 9>&- >/dev/null 2>&1 \
@@ -271,6 +297,7 @@ case "$1" in
         [ -n "$2" ] || die "usage: wifi connect SSID [PASSWORD]"
         need_tools; need_if
         mkdir -p $NETS $RUN
+        lock_join
         # a remembered network, no password given: as remembered (its PSK),
         # not written over as an open one
         if [ -z "$3" ] && [ -f "$NETS/$(hexof "$2").conf" ]; then
@@ -289,6 +316,9 @@ case "$1" in
         set -- $NETS/*.conf
         [ -e "$1" ] || die "no remembered networks: wifi connect SSID [PASSWORD]"
         need_tools; need_if
+        lock_join
+        set -- $NETS/*.conf
+        [ -e "$1" ] || die "no remembered networks"
         say "Joining a remembered network..."
         start "$@" && say "Connected: $(iw dev $IF link | sed -n 's/^[[:space:]]*SSID: //p'), $(addr4)" ;;
     down)
@@ -304,9 +334,12 @@ case "$1" in
     forget)
         [ -n "$2" ] || die "usage: wifi forget SSID"
         lock_join
-        f="$NETS/$(hexof "$2").conf"
+        hex=$(hexof "$2")
+        f="$NETS/$hex.conf"
         [ -e "$f" ] || die "\"$2\" is not remembered"
-        rm -f "$f"; unlock_join; say "Forgot \"$2\"." ;;
+        forget_live "$hex"
+        rm -f "$f" || die "could not forget network"
+        unlock_join; say "Forgot \"$2\"." ;;
     auto)
         case "$2" in
             on)  mkdir -p $DIR; touch $DIR/auto; say "Joins the remembered networks at boot." ;;
