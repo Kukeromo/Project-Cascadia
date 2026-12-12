@@ -328,7 +328,7 @@ pkill -x fuzzel && exit 0
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 NETS=/etc/wifi/networks
 TAB=$(printf '\t')
-hexof() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+hexof() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
 # a line while something takes its time, gone when it is done
 busy() { fuzzel --dmenu --prompt-only "$1" </dev/null >/dev/null 2>&1 & BUSY=$!; }
 unbusy() { kill "$BUSY" 2>/dev/null; wait "$BUSY" 2>/dev/null; }
@@ -391,7 +391,8 @@ if [ -f "$NETS/$(hexof "$ssid").conf" ]; then
             confirm=$(printf 'Cancel\nForget Network\n' | pick "Forget $ssid?") || exit 0
             [ "$confirm" = 1 ] || exit 0
             if wifi forget "$ssid" >/dev/null 2>&1 && [ ! -e "$NETS/$(hexof "$ssid").conf" ]; then
-                [ "$ssid" != "$cur" ] || wifi down >/dev/null 2>&1
+                now=$(iw dev wlan0 link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p')
+                [ "$ssid" != "$now" ] || wifi down >/dev/null 2>&1
             else
                 say "Could not forget network"
             fi

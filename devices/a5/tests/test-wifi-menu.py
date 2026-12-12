@@ -90,6 +90,13 @@ class Menu(unittest.TestCase):
         self.assertEqual(self.run_menu("021"), [f"forget {NAME}"])
         self.assertFalse(self.profile.exists())
 
+    def test_repeated_blocks_in_full_length_name(self):
+        name = 'abcd' * 8
+        self.profile.unlink()
+        self.profile = self.root / (name.encode().hex() + ".conf")
+        self.profile.write_text("# ssid: " + name + "\n")
+        self.assertEqual(self.run_menu("021"), [f"forget {name}"])
+
     def test_forget_current_network(self):
         self.assertEqual(self.run_menu("00", CURRENT=NAME), ["down"])
         self.assertEqual(self.run_menu("021", CURRENT=NAME), [f"forget {NAME}", "down"])
