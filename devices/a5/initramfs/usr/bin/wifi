@@ -3,8 +3,8 @@
 #
 #   wifi                        where things stand, and what to type next
 #   wifi scan                   the networks in range
-#   wifi connect SSID [PASS]    join (open without PASS, or as remembered),
-#                               get an address, and remember the network
+#   wifi connect-secure SSID    prompt without echo, or read one line on stdin
+#   wifi connect SSID           join an open or remembered network
 #   wifi up                     join the remembered networks
 #   wifi down                   leave; stop wpa_supplicant and DHCP
 #   wifi forget SSID            drop a remembered network
@@ -19,6 +19,9 @@
 # Installed from the image into /usr/bin on every boot (initramfs/init), and
 # `wifi up` runs from stage 2 when /etc/wifi/auto exists.
 
+# Don't trace credentials. The legacy 'connect SSID PASS' form still exposes
+# PASS in the caller's command history and the wifi process arguments.
+set +ax
 IF=wlan0
 DIR=/etc/wifi
 NETS=$DIR/networks
@@ -31,7 +34,7 @@ die()  { printf 'wifi: %s\n' "$*" >&2; exit 1; }
 # The chip's power and bus below are the iPad mini's (BCM4334 on HSIC behind
 # EHCI).  The iPad 2's BCM4329 sits on SDIO, where brcmfmac and the MMC core
 # do the bring-up themselves; only the join part of this applies there.
-BOARD=$(cascadia-board 2>/dev/null || echo unknown)
+BOARD=$(cascadia-board </dev/null 2>/dev/null || echo unknown)
 hexof() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
 
 need_tools() {
@@ -130,12 +133,42 @@ stop() {
     fi
 }
 
-# network_block SSID [PASS] -- one wpa_supplicant network, SSID in hex
+# Read before taking the join lock. An empty or interrupted secure prompt
+# must never become a request for an open or previously saved network.
+read_password() {
+    if [ -t 0 ]; then
+        tty_mode=$(stty -g) || die "cannot read terminal settings"
+        trap 'stty "$tty_mode"; printf "\n" >&2' EXIT
+        trap 'exit 1' HUP INT TERM TSTP
+        stty -echo || die "cannot hide input"
+        printf 'Wi-Fi password: ' >&2
+    fi
+    IFS= read -r pass || die "password entry cancelled"
+    if [ -t 0 ]; then
+        stty "$tty_mode" || die "cannot restore terminal settings"
+        trap - EXIT HUP INT TERM TSTP
+        printf '\n' >&2
+    fi
+}
+
+# Shell builtin printf preserves literal characters and leading spaces.
+# wpa_passphrase includes a plaintext comment in its output. Keep it inside
+# this subshell and return only a single validated key to the profile writer.
+derive_psk() {
+    [ "${#pass}" -ge 8 ] && [ "${#pass}" -le 63 ] || die "a WPA password is 8 to 63 bytes"
+    case "$pass" in
+        *"$(printf '\r')"*|*'
+'*) die "the password must fit on one line" ;;
+    esac
+    unset block
+    block=$(printf '%s\n' "$pass" | wpa_passphrase "$1" 2>/dev/null) || die "cannot derive WPA key"
+    printf '%s\n' "$block" | sed -n 's/^[[:space:]]*psk=\([0-9a-f]\{64\}\)$/\1/p'
+}
+
+# network_block SSID -- one wpa_supplicant network, SSID in hex
 network_block() {
     printf 'network={\n\tssid=%s\n\tscan_ssid=1\n' "$(hexof "$1")"
-    if [ -n "$2" ]; then
-        psk=$(wpa_passphrase "$1" "$2" 2>/dev/null | sed -n 's/^[[:space:]]*psk=\([0-9a-f]\{64\}\)$/\1/p')
-        [ -n "$psk" ] || die "a WPA password is 8 to 63 characters"
+    if [ -n "$psk" ]; then
         printf '\tkey_mgmt=WPA-PSK\n\tpsk=%s\n' "$psk"
     else
         printf '\tkey_mgmt=NONE\n'
@@ -263,7 +296,8 @@ status() {
     [ -e $DIR/auto ] && say "Joins at boot: on." || say "Joins at boot: off."
     say ""
     say "  wifi scan                  networks in range"
-    say "  wifi connect SSID [PASS]   join one (quotes around names with spaces)"
+    say "  wifi connect-secure SSID   join with a password (hidden prompt)"
+    say "  wifi connect SSID          join an open or remembered network"
     say "  wifi up | down             join the remembered ones | leave"
     say "  wifi forget SSID           drop one"
     say "  wifi auto on|off           join at boot"
@@ -293,28 +327,38 @@ case "$1" in
         status ;;
     scan)
         scan ;;
-    connect)
-        [ -n "$2" ] || die "usage: wifi connect SSID [PASSWORD]"
-        need_tools; need_if
+    supports-connect-secure) exit 0 ;;
+    connect|connect-secure)
+        [ -n "$2" ] || die "usage: wifi $1 SSID"
+        [ "$1" != connect-secure ] || [ "$#" = 2 ] || die "usage: wifi connect-secure SSID"
+        need_tools </dev/null
+        unset pass psk
+        if [ "$1" = connect-secure ] || [ -n "$3" ]; then
+            if [ "$1" = connect-secure ]; then read_password; else pass=$3; fi
+            psk=$(LC_ALL=C derive_psk "$2") || exit 1
+            unset pass
+            [ "${#psk}" = 64 ] || die "cannot derive WPA key"
+        fi
+        need_if
         mkdir -p $NETS $RUN
         lock_join
         # a remembered network, no password given: as remembered (its PSK),
         # not written over as an open one
-        if [ -z "$3" ] && [ -f "$NETS/$(hexof "$2").conf" ]; then
+        if [ -z "$psk" ] && [ -f "$NETS/$(hexof "$2").conf" ]; then
             say "Joining \"$2\" (remembered)..."
             start "$NETS/$(hexof "$2").conf" && say "Connected: $(addr4)."
             exit
         fi
         f=$RUN/new.$$.conf
         trap 'rm -f "$f"' EXIT
-        (umask 077; { printf '# ssid: %s\n' "$2"; network_block "$2" "$3"; } > "$f") || exit 1
+        (umask 077; { printf '# ssid: %s\n' "$2"; network_block "$2"; } > "$f") || exit 1
         say "Joining \"$2\"..."
         start --remember "$NETS/$(hexof "$2").conf" "$f" &&
             say "Connected: $(addr4). Remembered -- 'wifi up' joins it again."
         ;;
     up)
         set -- $NETS/*.conf
-        [ -e "$1" ] || die "no remembered networks: wifi connect SSID [PASSWORD]"
+        [ -e "$1" ] || die "no remembered networks: wifi connect-secure SSID or wifi connect SSID"
         need_tools; need_if
         lock_join
         set -- $NETS/*.conf

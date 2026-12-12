@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Exercise the real wifi command with a private filesystem and fake clients."""
+import os
 from pathlib import Path
+import pty
+import select
 import shutil
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 
@@ -25,7 +29,14 @@ case "${0##*/}" in
                 if [ -f fail-reload ]; then echo FAIL; else echo OK; fi ;;
             *) echo wpa_state=SCANNING ;;
         esac ;;
-    wpa_passphrase) printf 'psk=%064d\n' 0 ;;
+    wpa_passphrase)
+        [ "$#" = 1 ] && [ -z "${pass+x}" ] || exit 1
+        IFS= read -r line && [ "$line" = "${EXPECTED:-mock-only}" ] || exit 1
+        printf '#psk="%s"\n' "$line"
+        printf '%s\n' "$line" >&2
+        [ ! -f bad-key ] || { echo 'psk=invalid'; exit 0; }
+        printf 'psk=%064d\n' 0
+        [ ! -f fail-key ] ;;
     iw)
         [ "$3" = link ] || exit 0
         if [ -f pause ] && mv pause waiting 2>/dev/null; then
@@ -71,7 +82,7 @@ class Wifi(unittest.TestCase):
         (self.root / "wifi").write_text(source)
         (self.root / "wifi").chmod(0o700)
         for cmd in ("mkdir", "flock", "cat", "grep", "rm", "sed", "awk", "head",
-                    "od", "tr", "mv", "real_sleep"):
+                    "od", "tr", "mv", "stty", "real_sleep"):
             (self.root / "bin" / cmd).symlink_to(shutil.which("sleep" if cmd == "real_sleep" else cmd))
         for cmd in commands:
             path = self.root / "bin" / cmd
@@ -80,14 +91,74 @@ class Wifi(unittest.TestCase):
         self.options = dict(cwd=self.root, env={"PATH": str(self.root / "bin")},
                             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    def command(self, *args, code=0):
-        out = subprocess.run(["./wifi", *args], timeout=5, **self.options)
+    def command(self, *args, code=0, data=None):
+        out = subprocess.run(["./wifi", *args], input=data, timeout=5, **self.options)
         self.assertEqual(out.returncode, code, out.stdout)
         return out.stdout
 
     def events(self):
         path = self.root / "events"
         return path.read_text().splitlines() if path.exists() else []
+
+    def test_password_on_stdin(self):
+        (self.root / "joined").touch()
+        value = " -demo * $value \\ ' \" %s $(false)  "
+        self.options["env"].update({"EXPECTED": value, "pass": "inherited"})
+        self.assertEqual(self.command("supports-connect-secure"), "")
+        output = self.command("connect-secure", "demo", data=value + "\n")
+        self.assertNotIn(value, output)
+        for name in ("etc/wifi/networks/64656d6f.conf", "run/wifi/wpa_supplicant.conf"):
+            profile = (self.root / name).read_text()
+            self.assertIn("psk=" + "0" * 64, profile)
+            self.assertNotIn("#psk", profile)
+            self.assertNotIn(value, profile)
+
+    def test_cancel_and_bad_key_do_not_replace_network(self):
+        saved = self.root / "etc/wifi/networks/6578616d706c65.conf"
+        before = saved.read_bytes()
+        for data in ("", "\n", "mock-only", "short\n", "mock-only\r\n", "a" * 64 + "\n"):
+            with self.subTest(data=data):
+                self.options["env"]["EXPECTED"] = data.rstrip("\n")
+                self.command("connect-secure", "example", data=data, code=1)
+        del self.options["env"]["EXPECTED"]
+        for flag in ("bad-key", "fail-key"):
+            with self.subTest(flag=flag):
+                (self.root / flag).touch()
+                out = self.command("connect-secure", "example", data="mock-only\n", code=1)
+                self.assertIn("cannot derive", out)
+                self.assertNotIn("mock-only", out)
+                (self.root / flag).unlink()
+        self.assertEqual(before, saved.read_bytes())
+        self.assertFalse((self.root / "run/wifi").exists())
+        self.assertEqual(self.events(), [])
+
+    def test_hidden_prompt_and_restore(self):
+        (self.root / "joined").touch()
+        for mode in ("eof", "interrupt", "success"):
+            with self.subTest(mode=mode):
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, slave)
+                initial = termios.tcgetattr(slave)
+                options = dict(self.options, stdin=slave, stdout=slave, stderr=slave)
+                with subprocess.Popen(["./wifi", "connect-secure", "demo"], **options) as proc:
+                    try:
+                        self.assertTrue(select.select([master], [], [], 3)[0])
+                        self.assertIn(b"Wi-Fi password:", os.read(master, 1024))
+                        self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO)
+                        if mode == "interrupt":
+                            proc.terminate()
+                        else:
+                            os.write(master, b"\x04" if mode == "eof" else b"mock-only\n")
+                        self.assertEqual(proc.wait(timeout=5), int(mode != "success"))
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                self.assertEqual(initial, termios.tcgetattr(slave))
+                self.assertTrue(select.select([master], [], [], 3)[0])
+                self.assertNotIn(b"mock-only", os.read(master, 4096))
+                if mode != "success":
+                    self.assertEqual(self.events(), [])
 
     def test_fast_and_late_lease(self):
         (self.root / "joined").touch()
