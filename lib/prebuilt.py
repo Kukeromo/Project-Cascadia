@@ -112,8 +112,9 @@ def fetch(url, path, size):
                         rate = have / max(time.time() - t0, 0.1) / 1048576
                         sys.stderr.write('\r    %s  %5.1f%%  %6.1f MB  %5.1f MB/s ' % (
                             os.path.basename(path), 100.0 * have / size, have / 1048576, rate))
-            # A short response can end cleanly, even when urllib reports no error.
-            if have < size:
+            # EOF can arrive without an error. A complete, capped 206 range
+            # advances the offset normally and should not use a retry.
+            if have < end:
                 raise OSError('short download (%d of %d bytes)' % (have, size))
         except (OSError, http.client.HTTPException) as e:
             have = os.path.getsize(part) if os.path.exists(part) else 0

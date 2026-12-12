@@ -60,6 +60,15 @@ class Downloads(unittest.TestCase):
         self.assertEqual(self.dest.read_bytes(), b'abcdef')
         self.assertFalse(self.part.exists())
 
+    def test_complete_ranges_do_not_exhaust_retries(self):
+        # A server may cap each successful Range response.
+        self.part.write_bytes(b'a')
+        self.open.side_effect = [Reply(bytes([value]), 'bytes %d-%d/8' % (i, i))
+                                 for i, value in enumerate(b'bcdefgh', 1)]
+        prebuilt.fetch(URL, str(self.dest), 8)
+        self.sleep.assert_not_called()
+        self.assertEqual(self.dest.read_bytes(), b'abcdefgh')
+
     def test_mixed_failures_preserve_partial_for_next_run(self):
         self.dest.write_bytes(b'old')
         with self.assertRaisesRegex(SystemExit, 'resume'):
