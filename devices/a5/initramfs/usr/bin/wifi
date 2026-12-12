@@ -89,6 +89,29 @@ need_if() {
 connected() { iw dev $IF link 2>/dev/null | grep -q '^Connected'; }
 addr4() { ip -4 addr show $IF 2>/dev/null | awk '/inet /{ print $2; exit }'; }
 
+# Serialize changing the clients, never the wait for a network. Close fd 9
+# in both daemons so a background join cannot block 'wifi down'.
+lock_join() {
+    mkdir -p "$RUN" || die "cannot create $RUN"
+    exec 9>"$RUN/join.lock"
+    flock 9 || die "cannot lock $RUN/join.lock"
+}
+
+unlock_join() { exec 9>&-; }
+
+# A daemon can return from the launch before its pidfile appears.
+wait_pid() {
+    tries=0
+    while [ ! -s "$1" ] && [ "$tries" -lt 20 ]; do
+        sleep 0.05; tries=$((tries + 1))
+    done
+    [ -s "$1" ]
+}
+
+same_join() {
+    [ -s "$RUN/wpa.pid" ] && [ "$(cat "$RUN/wpa.pid")" = "$joining" ]
+} 2>/dev/null
+
 stop() {
     for p in $RUN/udhcpc.pid $RUN/wpa.pid; do
         [ -s "$p" ] && kill "$(cat "$p")" 2>/dev/null
@@ -120,40 +143,64 @@ network_block() {
     printf '}\n'
 }
 
-# start FILE... -- wpa_supplicant on these networks, then DHCP
+# start [--remember DEST] FILE... -- wpa_supplicant on these networks, then DHCP
 start() {
-    mkdir -p $RUN
-    { echo "ctrl_interface=$RUN/ctrl"; cat "$@"; } > $CONF
+    remember=
+    if [ "$1" = --remember ]; then remember=$2; shift 2; fi
+    lock_join
+    (umask 077; { echo "ctrl_interface=$RUN/ctrl"; cat "$@"; } > $CONF) || die "cannot write $CONF"
     stop
-    wpa_supplicant -B -i $IF -c $CONF -P $RUN/wpa.pid >/dev/null 2>&1 \
+    wpa_supplicant -B -i $IF -c $CONF -P $RUN/wpa.pid 9>&- >/dev/null 2>&1 \
         || die "wpa_supplicant did not start"
+    wait_pid "$RUN/wpa.pid" || die "missing wpa_supplicant pid"
+    joining=$(cat "$RUN/wpa.pid")
+    # Save a new network once the supplicant starts, still under the lock.
+    # Saving after the wait could undo a newer connect or forget.
+    if [ -n "$remember" ]; then
+        mv "$1" "$remember" || die "cannot remember network"
+    fi
     # brcmfmac starts with power save on, and then, after a minute or so
     # without traffic, the chip stops answering ARP: the iPad is up, but ssh
     # to it says "No route to host" until it sends something itself.  Off
     # costs a little battery; a device nobody can reach costs more.
     iw dev $IF set power_save off 2>/dev/null
-    i=0
+    unlock_join
+    late=0; i=0
     until connected; do
+        same_join || return 1
         if [ $i -ge 40 ]; then
             st=$(wpa_cli -p $RUN/ctrl -i $IF status 2>/dev/null | sed -n 's/^wpa_state=//p')
             say "not connected after 20 s (wpa_state ${st:-?})."
             [ "$st" = "4WAY_HANDSHAKE" ] || [ "$st" = "DISCONNECTED" ] \
                 && say "With a password that usually means a wrong one."
-            say "Still trying in the background; 'wifi down' stops it."
-            return 1
+            late=1
+            break
         fi
         sleep 0.5; i=$((i + 1))
     done
-    setsid udhcpc -f -i $IF -p $RUN/udhcpc.pid -S >$RUN/udhcpc.log 2>&1 </dev/null &
+    # A timeout only ends the foreground wait. BusyBox udhcpc without -n
+    # keeps retrying, so even a later association gets an address. Check the
+    # supplicant again under the lock in case down/reset/another join won.
+    lock_join
+    same_join || { unlock_join; return 1; }
+    setsid udhcpc -f -i $IF -p $RUN/udhcpc.pid -S 9>&- >$RUN/udhcpc.log 2>&1 </dev/null &
+    # Let stop() see the client even if called as soon as we return.
+    wait_pid "$RUN/udhcpc.pid" || die "DHCP client did not start (log: $RUN/udhcpc.log)"
+    unlock_join
+    if [ $late = 1 ]; then
+        say "Still trying in the background; 'wifi down' stops it."
+        return 1
+    fi
     i=0
     until [ -n "$(addr4)" ]; do
+        same_join || return 1
         if [ $i -ge 30 ]; then
             say "joined, but no address from DHCP in 15 s (log: $RUN/udhcpc.log)"
             return 1
         fi
         sleep 0.5; i=$((i + 1))
     done
-    return 0
+    same_join
 }
 
 ssid_of() { sed -n 's/^# ssid: //p' "$1"; }
@@ -231,16 +278,13 @@ case "$1" in
             start "$NETS/$(hexof "$2").conf" && say "Connected: $(addr4)."
             exit
         fi
-        f=$RUN/new.conf
-        { printf '# ssid: %s\n' "$2"; network_block "$2" "$3"; } > $f || exit 1
+        f=$RUN/new.$$.conf
+        trap 'rm -f "$f"' EXIT
+        (umask 077; { printf '# ssid: %s\n' "$2"; network_block "$2" "$3"; } > "$f") || exit 1
         say "Joining \"$2\"..."
-        if start $f; then
-            mv $f "$NETS/$(hexof "$2").conf"
+        start --remember "$NETS/$(hexof "$2").conf" "$f" &&
             say "Connected: $(addr4). Remembered -- 'wifi up' joins it again."
-        else
-            mv $f "$NETS/$(hexof "$2").conf"
-            exit 1
-        fi ;;
+        ;;
     up)
         set -- $NETS/*.conf
         [ -e "$1" ] || die "no remembered networks: wifi connect SSID [PASSWORD]"
@@ -248,18 +292,21 @@ case "$1" in
         say "Joining a remembered network..."
         start "$@" && say "Connected: $(iw dev $IF link | sed -n 's/^[[:space:]]*SSID: //p'), $(addr4)" ;;
     down)
-        stop; say "Wi-Fi disconnected." ;;
+        lock_join; stop; unlock_join; say "Wi-Fi disconnected." ;;
     chip)
         need_chip ;;
     reset)
-        stop; say "Power-cycling the Wi-Fi chip..."; chip_cycle; need_chip
+        lock_join; stop
+        say "Power-cycling the Wi-Fi chip..."; chip_cycle; need_chip
+        unlock_join
         say "$IF is back."
         [ -e $DIR/auto ] && exec "$0" up ;;
     forget)
         [ -n "$2" ] || die "usage: wifi forget SSID"
+        lock_join
         f="$NETS/$(hexof "$2").conf"
         [ -e "$f" ] || die "\"$2\" is not remembered"
-        rm -f "$f"; say "Forgot \"$2\"." ;;
+        rm -f "$f"; unlock_join; say "Forgot \"$2\"." ;;
     auto)
         case "$2" in
             on)  mkdir -p $DIR; touch $DIR/auto; say "Joins the remembered networks at boot." ;;
