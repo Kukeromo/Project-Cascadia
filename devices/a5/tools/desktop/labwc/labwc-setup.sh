@@ -43,7 +43,7 @@ apk add --no-progress dropbear dropbear-scp nfs-utils libtirpc-conf busybox-stat
 
 apk add --no-progress labwc seatd xwayland waybar wvkbd fuzzel foot swaybg \
     wlr-randr grim font-dejavu font-awesome dbus adwaita-icon-theme py3-cairo \
-    pcmanfm hicolor-icon-theme
+    pcmanfm hicolor-icon-theme py3-gobject3 gtk+3.0
 
 mkdir -p /etc/xdg/labwc /etc/xdg/waybar-cascadia /etc/xdg/fuzzel /usr/local/bin \
          /usr/local/share/applications /usr/share/backgrounds/cascadia
@@ -424,8 +424,17 @@ elif [ "$i" -eq "$np" ]; then
     [ -n "$found" ] || { say "Nothing found"; exit 0; }
     j=$(printf '%s\n' "$found" | awk '{ a = $1; $1 = ""; sub(/^ +/, ""); print $0 "  · " a }' | pick) || exit 0
     a=$(printf '%s\n' "$found" | sed -n "$((j + 1))p" | cut -d' ' -f1)
-    busy "Pairing…"; bluetooth pair "$a" >/tmp/bt-menu.log 2>&1; r=$?; unbusy
-    [ $r = 0 ] || say "Pairing failed"
+    # Own the BlueZ agent only for this request. Keep codes off disk.
+    bt-pair "$a"
+    case $? in
+        0)
+            if ! connected "$a"; then
+                busy "Connecting…"; bluetooth connect "$a" >/dev/null 2>&1; r=$?; unbusy
+                [ "$r" = 0 ] || say "Paired. Tap the device to reconnect."
+            fi ;;
+        2) exit 0 ;;
+        *) say "Pairing failed. Check pairing mode." ;;
+    esac
 else
     busy "Turning Bluetooth off…"; bluetooth off >/tmp/bt-menu.log 2>&1; unbusy
 fi
