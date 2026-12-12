@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Run with tests/test-sftl-power-cuts.sh [--quick] from devices/a5.
+ * Run with tests/test-sftl-power-cuts.sh [--quick|--sanitize] from devices/a5.
  * The portable writer, map and replay code operate on synthetic pages.
  * No device path or captured image is accepted.
  *
@@ -11,7 +11,7 @@
  * A rescue can move live pages, so verify the new map on a separate
  * remount before rolling the fixture back for the next cut.
  */
-#include "sftl.h"
+#include "sftl-fixture.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,17 +19,12 @@
 _Static_assert(SFTL_BANKS == 4 && SFTL_LBA_SIZE == 4096 &&
                SFTL_LBAS_PER_PAGE == 4 && SFTL_BATCH_PAGES == 32, "unexpected layout");
 
-#define ROWS (SFTL_MLC_PAGES * SFTL_BANKS)
-#define HIDDEN (SFTL_TOTAL_LBAS - 16)
 #define SIG (sftl_geo.vfl_a - 1)
-enum { MAXOPS = SFTL_MAX_PAGES * SFTL_BANKS + SFTL_CTX_MAX_PAGES + 16,
-       BASE = 2100000, COUNT = 128 };
+enum { MAXOPS = SFTL_MAX_PAGES * SFTL_BANKS + SFTL_CTX_MAX_PAGES + 16 };
 /* Markers stand in for two header copies, two unrelated volume sectors,
  * and both adjacent sectors. No filesystems, private identifiers or dumps. */
 static const u32 guards[] = {0, 4095, 16384, 655360, BASE - 1, BASE + COUNT};
 #define NG (sizeof guards / sizeof guards[0])
-struct payload { u8 data[SFTL_PAGE_SIZE], meta[SFTL_META_PAGE]; };
-struct image { const struct payload *p[SFTL_MAX_SB][SFTL_MAX_PAGES * SFTL_BANKS]; };
 enum kind { DATA, PAD, BTOC, CTX, ERASE, NKINDS };
 struct request { unsigned start, count, gen; };
 static const struct request requests[] = {
@@ -50,29 +45,32 @@ struct state {
     u32 vba[COUNT + NG + 16];
 };
 static struct op journal[MAXOPS];
-static struct image baseline, live, before_continuation;
+struct image live;
+static struct image baseline, before_continuation;
 static struct payload *owned[MAXOPS * 3];
 static u8 samples[6][COUNT][4096];
-static unsigned allocated, nevents, req_index, phase, cut, profile;
+static unsigned allocated, nevents, req_index;
+unsigned phase, cut, profile;
 static unsigned long trials, mounts, checked, reads, continued;
-static u32 loaded_size, loaded_sb, media_sb;
+static u32 loaded_size, loaded_sb;
+u32 media_sb;
 static bool negative_test;
-static const char *scenario = "baseline";
-static bool writing, tracing, recovering;
+const char *scenario = "baseline";
+static bool writing, recovering;
+static enum { OFF, REQUESTS, RECOVERY } tracing;
 static unsigned long rescued;
 static unsigned touched, touched_sb[MAXOPS];
 
-static const struct payload *failed;
+static const struct payload *failed, *second_failed;
 static unsigned fault_sb, fault_row;
 
-static void check(bool ok, const char *expr, int line)
+void check(bool ok, const char *expr, const char *file, int line)
 {
     if (ok) return;
-    fprintf(stderr, "FAIL profile=%u scenario=%s cut=%u phase=%u line=%d %s\n",
-            profile, scenario, cut, phase, line, expr);
+    fprintf(stderr, "FAIL profile=%u scenario=%s cut=%u phase=%u %s:%d %s\n",
+            profile, scenario, cut, phase, file, line, expr);
     exit(1);
 }
-#define REQUIRE(x) check(!!(x), #x, __LINE__)
 
 /* Roll back just the superblocks touched by give_up_torn(), including
  * any bank erase. Page payloads are immutable once programmed. */
@@ -143,8 +141,8 @@ static void slc(unsigned bank, unsigned block, unsigned page, u8 *d, u8 *m, u8 *
     }
 }
 
-static int read_page(void *hw, unsigned bank, unsigned sb, unsigned page, bool is_slc,
-                     u8 *data, u8 *meta, u8 *st)
+int read_page(void *hw, unsigned bank, unsigned sb, unsigned page, bool is_slc,
+              u8 *data, u8 *meta, u8 *st)
 {
     struct image *img = hw;
     REQUIRE(img == &live);
@@ -160,8 +158,8 @@ static int read_page(void *hw, unsigned bank, unsigned sb, unsigned page, bool i
         memset(data, 0xff, SFTL_PAGE_SIZE);
         memset(meta, 0xff, SFTL_META_PAGE);
         *st = SFTL_ST_ERASED;
-    } else if (p == failed) {
-        REQUIRE(sb == fault_sb && row == fault_row);
+    } else if (p == failed || p == second_failed) {
+        if (p == failed) REQUIRE(sb == fault_sb && row == fault_row);
         /* The device explicitly signals a bad page. Never substitute
          * good data into the failed slot. */
         memset(data, 0xcc, SFTL_PAGE_SIZE);
@@ -203,7 +201,7 @@ static void record(struct op e)
 static int program(void *hw, const struct sftl_prog *p, unsigned n)
 {
     REQUIRE(hw == &live && writing && n);
-    if (tracing && req_index < NR) {
+    if (tracing == REQUESTS && req_index < NR) {
         const struct request *r = &requests[req_index];
         REQUIRE(n == (r->start % 4 + r->count + 3) / 4);
     }
@@ -222,7 +220,7 @@ static int program(void *hw, const struct sftl_prog *p, unsigned n)
             break;
         default: REQUIRE(false); return -EIO;
         }
-        if (tracing) REQUIRE((req_index < NR) == (k == DATA));
+        if (tracing == REQUESTS) REQUIRE((req_index < NR) == (k == DATA));
         record((struct op){k, p[i].block, 4u * p[i].page + p[i].bank, pg, req_index, i});
     }
     return 0;
@@ -245,7 +243,7 @@ static void reopen(struct sftl *fs)
     REQUIRE(fs->shape[SFTL_NUM_SB - 1].width == 4 && fs->sig_block == SIG);
 }
 
-static void drop(struct sftl *fs)
+void drop(struct sftl *fs)
 {
     sftl_writer_stop(fs);
     sftl_exit(fs);
@@ -314,13 +312,14 @@ static void capture(void)
     REQUIRE(fs.ctx_lbas == profile && fs.n_ctx == 2);
     REQUIRE(!sftl_writer_start(&fs, 1));
     baseline = live;
-    tracing = true;
+    tracing = REQUESTS;
     for (req_index = 0; req_index < NR; req_index++) {
         const struct request *r = &requests[req_index];
         REQUIRE(!sftl_write(&fs, BASE + r->start, r->count, samples[r->gen][r->start]));
     }
     REQUIRE(!sftl_checkpoint(&fs));
-    tracing = writing = false;
+    tracing = OFF;
+    writing = false;
     drop(&fs);
     live = baseline;
 }
@@ -376,6 +375,16 @@ static void examine(struct sftl *fs, const struct oracle *o, struct state *s)
     }
 }
 
+static void restore(unsigned mark)
+{
+    recovering = writing = false;
+    while (touched) {
+        unsigned sb = touched_sb[--touched];
+        memcpy(live.p[sb], before_continuation.p[sb], sizeof live.p[sb]);
+    }
+    while (allocated > mark) free(owned[--allocated]);
+}
+
 static void trial(const struct oracle *o)
 {
     struct state first = {0}, second = {0};
@@ -412,11 +421,7 @@ static void trial(const struct oracle *o)
         examine(&fs, o, &after);
         REQUIRE(!memcmp(moved.vba, after.vba, sizeof moved.vba));
         drop(&fs);
-        while (touched) {
-            unsigned sb = touched_sb[--touched];
-            memcpy(live.p[sb], before_continuation.p[sb], sizeof live.p[sb]);
-        }
-        while (allocated > mark) free(owned[--allocated]);
+        restore(mark);
     }
     phase = 3;
     reopen(&fs);
@@ -584,11 +589,136 @@ static void skewed(void)
             profile, tried, hidden);
 }
 
+/* Interrupt recovery of a torn checkpoint. The original unreadable
+ * page stays retired while we cut each prefix of the recovery writes. */
+static void capture_recovery(struct oracle *o)
+{
+    capture();
+    /* Lose power when writing the first padding page. All four data
+     * requests have already returned success. Derive the expected bytes
+     * from these requests, independent of any relocation or replay. */
+    memset(o, 1, sizeof *o);
+    for (unsigned i = 0; i < NR; i++)
+        memset(o->gen + requests[i].start, requests[i].gen, requests[i].count);
+    unsigned data = 0;
+    for (unsigned i = 0; i < nevents; i++) {
+        struct op *op = &journal[i];
+        apply(op);
+        if (op->kind == DATA) data++;
+        if (op->kind != PAD) continue;
+        REQUIRE(data == 37);
+        failed = op->pg;
+        fault_sb = op->sb;
+        fault_row = op->row;
+        break;
+    }
+    REQUIRE(failed && fault_row == 37);
+    /* Discard the tail of the earlier checkpoint and capture only
+     * the recovery transaction and its subsequent checkpoint. */
+    while (allocated && owned[allocated - 1] != failed) free(owned[--allocated]);
+    REQUIRE(allocated);
+    struct state state;
+    struct sftl fs;
+    reopen(&fs);
+    examine(&fs, o, &state);
+    nevents = 0;
+    tracing = RECOVERY;
+    recovering = writing = true;
+    REQUIRE(!sftl_writer_start(&fs, 1));
+    REQUIRE(fs.wr->need_commit && !fs.rec[fault_sb].valid);
+    REQUIRE(!sftl_checkpoint(&fs));
+    drop(&fs);
+    tracing = OFF;
+    /* Roll back the medium but retain the newly recorded payloads. */
+    restore(allocated);
+    REQUIRE(nevents == ROWS + 12 + profile / 4);
+}
+
+static void retry_cut(const struct oracle *expected, bool corrupt)
+{
+    struct oracle next = *expected;
+    struct state s;
+    struct sftl fs;
+    u8 data[4096];
+    unsigned mark = allocated;
+    phase = 1;
+    reopen(&fs);
+    if (corrupt) {
+        u32 vba = sftl_map_get(&fs.map, BASE + 53);
+        u32 b, page, slot;
+        REQUIRE(sftl_locate(&fs, vba, &b, &page, &slot));
+        REQUIRE(b < 4 && page < SFTL_MLC_PAGES && live.p[sftl_sb_of(vba)][page * 4 + b]);
+        struct payload *p = blank();
+        *p = *live.p[sftl_sb_of(vba)][page * 4 + b];
+        p->data[SFTL_LBA_SIZE * slot + 8] ^= 1;
+        live.p[sftl_sb_of(vba)][page * 4 + b] = p;
+        fs.cache_valid = false;
+    }
+    examine(&fs, expected, &s);
+    phase = 2;
+    recovering = writing = true;
+    REQUIRE(!sftl_writer_start(&fs, 1));
+    REQUIRE(!fs.wr->wedged);
+    examine(&fs, expected, &s);
+    pattern(data, BASE + 53, 6);
+    REQUIRE(!sftl_write(&fs, BASE + 53, 1, data));
+    REQUIRE(!sftl_checkpoint(&fs));
+    drop(&fs);
+    phase = 3;
+    writing = false;
+    next.gen[53] = 6;
+    reopen(&fs);
+    examine(&fs, &next, &s);
+    REQUIRE(!s.replay);
+    drop(&fs);
+    restore(mark);
+    phase = 0;
+    trials++;
+}
+
+static void repeated_cuts(bool quick)
+{
+    unsigned counts[NKINDS] = {0}, ordered = 0, torn = 0;
+    struct oracle o;
+    scenario = "first tear";
+    capture_recovery(&o);
+    for (unsigned i = 0; i < nevents; i++) {
+        struct op *e = &journal[i];
+        cut = i + 1;
+        apply(e);
+        if (quick && e->kind == PAD && counts[PAD] && (i % 251) && e->row + 2 != ROWS)
+            continue;
+        counts[e->kind]++;
+        if (e->kind != ERASE) {
+            scenario = "second unreadable";
+            second_failed = e->pg;
+            retry_cut(&o, false);
+            second_failed = NULL;
+            torn++;
+        }
+        scenario = "second ordered";
+        retry_cut(&o, negative_test && e->kind == DATA && e->row == 16);
+        ordered++;
+    }
+    REQUIRE(quick ? counts[PAD] >= 2 : ordered == nevents);
+    REQUIRE(counts[DATA] == 32 && counts[ERASE] == 12 && counts[BTOC] == 1 &&
+            counts[CTX] == profile / 4 && ordered == torn + 12);
+    fprintf(stderr, "profile=%u repeated-cuts=%u ordered=%u retired=%u "
+            "boundaries data=%u padding=%u table=%u context=%u bank-erase=%u\n",
+            profile, ordered + torn, ordered, torn, counts[DATA], counts[PAD],
+            counts[BTOC], counts[CTX], counts[ERASE]);
+    failed = NULL;
+}
+
 int main(int argc, char **argv)
 {
-    bool quick = argc == 2 && !strcmp(argv[1], "--quick");
-    negative_test = argc == 2 && !strcmp(argv[1], "--negative-control");
-    REQUIRE(quick || negative_test || argc == 1);
+    REQUIRE(argc == 2 || argc == 3);
+    bool retry = !strcmp(argv[1], "retry");
+    bool pressure = !strcmp(argv[1], "pressure");
+    REQUIRE(retry || pressure || !strcmp(argv[1], "cuts"));
+    negative_test = argc == 3 && !strcmp(argv[2], "--negative-control");
+    bool quick = negative_test || (argc == 3 && !strcmp(argv[2], "--quick"));
+    REQUIRE(quick || argc == 2);
     for (unsigned i = 1; i < 6; i++)
         for (unsigned j = 0; j < COUNT; j++) pattern(samples[i][j], BASE+j, i);
     for (unsigned layout = 0; layout < 2; layout++) {
@@ -597,14 +727,27 @@ int main(int argc, char **argv)
         media_sb = layout ? SFTL_NUM_SB : 1056;
         profile = SFTL_CTX_TREE_VBA + SFTL_TREE_PAD;
         fprintf(stderr, "layout=%s superblocks=%u\n", sftl_geo.name, media_sb);
-        capture();
-        serial(quick);
-        skewed();
-        for (unsigned i = 0; i < allocated; i++) free(owned[i]);
-        allocated = nevents = cut = 0;
+        if (pressure) {
+            run_pressure(quick, negative_test);
+        } else if (retry) {
+            repeated_cuts(quick);
+        } else {
+            capture();
+            serial(quick);
+            skewed();
+        }
+        restore(0);
+        nevents = cut = phase = 0;
         memset(&live, 0, sizeof live);
         memset(&baseline, 0, sizeof baseline);
         scenario = "baseline";
+    }
+    if (pressure) return 0;
+    if (retry) {
+        REQUIRE(checked == (3 * trials + 2) * (COUNT + NG + 16));
+        fprintf(stderr, "PASS follow-up write, checkpoint and remount after %lu second cuts, "
+                "%lu sector checks\n", trials, checked);
+        return 0;
     }
     REQUIRE(mounts == 2 * trials && continued == 40 &&
             checked == (mounts + continued + 2 * rescued) * (COUNT + NG + 16));

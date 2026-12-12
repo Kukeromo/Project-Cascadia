@@ -1,26 +1,42 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Host cc only. --quick samples the long padding run but still exercises
-# every data, table, context and bank-erase boundary in both geometries.
+# Host cc only. --quick samples padding cuts and reduces low-spare cycles.
+# --sanitize runs that sample with ASan and UBSan.
 set -eu
-case "$#:${1:-}" in
-    0:|1:--quick) ;;
-    *) echo "usage: $0 [--quick]" >&2; exit 2;;
-esac
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ap=../patches/files/drivers/mtd/nand/apple
-"${CC:-cc}" -std=c11 -O2 -I"$ap" \
-    sftl-power-cuts.c "$ap"/sftl_format.c "$ap"/sftl_map.c "$ap"/sftl_mount.c \
-    "$ap"/sftl_write.c -o "$tmp/cuts"
-if "$tmp/cuts" --negative-control >/dev/null 2>"$tmp/negative"; then
-    echo 'Undetected hidden LBA mutation' >&2
-    exit 1
-fi
-grep -q '^unexpected bytes at lba=3906265 wanted generation=1$' "$tmp/negative" || {
-    cat "$tmp/negative" >&2
-    exit 1
-}
-echo 'PASS isolated control detected a changed byte in the last hidden sector'
-"$tmp/cuts" "$@" >/dev/null
+mode=
+case "$#:${1:-}" in
+    0:) set -- -O2 ;;
+    1:--quick) mode=--quick; set -- -O2 ;;
+    1:--sanitize)
+        mode=--quick
+        set -- -O1 -g -fno-omit-frame-pointer -no-pie -fsanitize=address,undefined \
+            -fno-sanitize-recover=all
+        export ASAN_OPTIONS=${ASAN_OPTIONS:-quarantine_size_mb=24:detect_leaks=1}
+        ;;
+    *) echo "usage: $0 [--quick|--sanitize]" >&2; exit 2;;
+esac
+"${CC:-cc}" -std=c11 "$@" -I"$ap" \
+    sftl-power-cuts.c sftl-pressure.c "$ap"/sftl_format.c "$ap"/sftl_map.c \
+    "$ap"/sftl_mount.c "$ap"/sftl_write.c -o "$tmp/cuts"
+
+for suite in cuts retry pressure; do
+    case "$suite" in
+        cuts) lba=3906265; generation=1 ;;
+        *) lba=2100053; generation=2 ;;
+    esac
+    status=0
+    "$tmp/cuts" "$suite" --negative-control >/dev/null 2>"$tmp/negative" || status=$?
+    if [ "$status" -ne 1 ] ||
+       ! grep -Fqx "unexpected bytes at lba=$lba wanted generation=$generation" "$tmp/negative" ||
+       grep -Eq 'Sanitizer|runtime error:' "$tmp/negative"; then
+        echo "Expected $suite to reject a changed byte at LBA $lba" >&2
+        cat "$tmp/negative" >&2
+        exit 1
+    fi
+    echo "PASS $suite detected a changed byte at LBA $lba"
+    "$tmp/cuts" "$suite" ${mode:+"$mode"} >/dev/null
+done
