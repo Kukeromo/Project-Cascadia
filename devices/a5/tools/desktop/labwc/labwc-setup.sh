@@ -324,6 +324,8 @@ cat > /usr/local/bin/wifi-menu <<'END'
 #!/bin/sh
 # wifi-menu -- Wi-Fi from the panel (waybar's Wi-Fi icon, or the desktop's
 # menu). Include saved networks even when the scan cannot see them.
+set +ax
+unset pass
 pkill -x fuzzel && exit 0
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 NETS=/etc/wifi/networks
@@ -406,22 +408,35 @@ elif [ "$ssid" = "$cur" ]; then
 elif [ "$sec" != open ]; then
     ask=1
 fi
-pass=
 if [ "$ask" = 1 ]; then
+    # A newer menu may be running with an older wifi from the boot image.
+    # Use a distinct verb. An option after 'connect SSID' could be saved as
+    # a literal password by the older helper.
+    if ! wifi supports-connect-secure </dev/null >/dev/null 2>&1; then
+        say "Update the Wi-Fi helper to enter a password."
+        exit 0
+    fi
     pkill -USR2 -x wvkbd-mobintl
-    pass=$(fuzzel --dmenu --password --prompt-only "Password for $ssid:  " </dev/null) || pass=
+    pass=$(fuzzel --dmenu --password --prompt-only "Password for $ssid:  " </dev/null 2>/dev/null) || pass=
     pkill -USR1 -x wvkbd-mobintl
     [ -n "$pass" ] || exit 0
+    case "$pass" in *'
+'*) say "Use a single line for the password."; exit 0 ;; esac
 fi
 busy "Joining $ssid…"
-result=$(wifi connect "$ssid" ${pass:+"$pass"} 2>&1)
+if [ "$ask" = 1 ]; then
+    result=$(printf '%s\n' "$pass" | wifi connect-secure "$ssid" 2>&1)
+else
+    result=$(wifi connect "$ssid" 2>&1)
+fi
 r=$?
 unset pass
 unbusy
 [ "$r" = 0 ] && exit 0
 case "$result" in
     *"no address from DHCP"*) say "Joined. Waiting for an IP address." ;;
-    *"a WPA password"*) say "Use 8 to 63 characters." ;;
+    *"a WPA password"*) say "Use 8 to 63 bytes." ;;
+    *"cannot derive WPA key"*) say "Could not prepare the Wi-Fi password." ;;
     *"not connected after"*4WAY_HANDSHAKE*) say "Check the saved password." ;;
     *"Still trying"*) say "Still trying. Check the password or signal." ;;
     *) say "Could not join. Check password and signal." ;;

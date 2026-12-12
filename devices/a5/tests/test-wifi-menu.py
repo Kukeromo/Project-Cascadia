@@ -9,7 +9,7 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[1] / "tools/desktop/labwc/labwc-setup.sh"
 MENU = SOURCE.read_text().split("cat > /usr/local/bin/wifi-menu <<'END'\n", 1)[1].split("\nEND", 1)[0]
 NAME = 'Test & * $(false)'
-SECRET = 'demo * $value'
+SECRET = " -demo * $value \\ ' \" %s $(false)  "
 MOCK = r'''#!/bin/sh
 case "${0##*/}" in
     iw) [ -z "$CURRENT" ] || printf ' SSID: %s\n' "$CURRENT" ;;
@@ -18,6 +18,7 @@ case "${0##*/}" in
         case "$*" in
             *--password*)
                 printf '%s\n' "$SECRET"
+                printf '%s\n' "$SECRET" >&2
                 [ -z "$CANCEL" ] ;;
             *--prompt-only*) exit 0 ;;
             *--index*)
@@ -27,10 +28,14 @@ case "${0##*/}" in
             *) echo "$*" >>menus ;;
         esac ;;
     wifi)
+        [ -z "${pass+x}" ] || echo "exported password" >>calls
         case "$1" in
             scan) cat scan; exit 0 ;;
-            connect)
-                [ "$#" = 2 ] || { [ "$#" = 3 ] && [ "$3" = "$SECRET" ]; } || exit 2
+            supports-connect-secure) [ -z "$OLD" ] && [ "$#" = 1 ] ;;
+            connect|connect-secure)
+                if [ "$1" = connect-secure ]; then
+                    IFS= read -r line && [ "$line" = "$SECRET" ] || exit 2
+                fi
                 echo "$1 $2 $#" >>calls
                 [ -z "$ERROR" ] || { echo "$ERROR" >&2; exit 1; } ;;
             forget) echo "$1 $2" >>calls; rm -f "$PROFILE" ;;
@@ -76,7 +81,7 @@ class Menu(unittest.TestCase):
 
     def test_changed_password_with_spaces(self):
         (self.root / "scan").write_text(f" -48 dBm  2412 MHz  WPA2  {NAME}\n" * 2)
-        self.assertEqual(self.run_menu("01"), [f"connect {NAME} 3"])
+        self.assertEqual(self.run_menu("01", **{"pass": "inherited"}), [f"connect-secure {NAME} 2"])
         self.assertEqual(self.menu.count(NAME), 1)
         self.assertIn("Change Password", self.menu)
         self.assertEqual((self.root / "signals").read_text().splitlines()[-2:], ["-USR2", "-USR1"])
@@ -85,6 +90,20 @@ class Menu(unittest.TestCase):
         self.assertEqual(self.run_menu("01", CANCEL="yes"), [])
         self.assertEqual(self.run_menu("020"), [])
         self.assertTrue(self.profile.exists())
+
+    def test_older_helper(self):
+        self.assertEqual(self.run_menu("01", OLD="yes"), [])
+        self.assertIn("Update the Wi-Fi helper", self.menu)
+        self.assertNotIn("-USR2", (self.root / "signals").read_text())
+        self.assertEqual(self.run_menu("00", OLD="yes"), [f"connect {NAME} 2"])
+        (self.root / "scan").write_text(" -50 dBm  2412 MHz  WPA2  New\n")
+        self.assertEqual(self.run_menu("0", OLD="yes"), [])
+        self.assertIn("Update the Wi-Fi helper", self.menu)
+
+    def test_no_fallback_after_secure_error(self):
+        self.assertEqual(self.run_menu("01", ERROR="cannot derive WPA key"),
+                         [f"connect-secure {NAME} 2"])
+        self.assertIn("Could not prepare", self.menu)
 
     def test_out_of_range_without_scan(self):
         self.assertEqual(self.run_menu("021"), [f"forget {NAME}"])
@@ -104,7 +123,7 @@ class Menu(unittest.TestCase):
     def test_open_and_new_secure(self):
         (self.root / "scan").write_text(" -50 dBm  2412 MHz  open  Open\n -55 dBm  2442 MHz  WPA2  New\n")
         self.assertEqual(self.run_menu("0"), ["connect Open 2"])
-        self.assertEqual(self.run_menu("1"), ["connect New 3"])
+        self.assertEqual(self.run_menu("1"), ["connect-secure New 2"])
 
     def test_timeout_messages(self):
         for error, text in (("joined, but no address from DHCP", "Waiting for an IP"),
