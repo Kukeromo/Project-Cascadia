@@ -1,0 +1,26 @@
+brcmfmac: release the USB control slot after a timeout
+
+The iPad mini's BCM4334 uses brcmfmac over HSIC. A timeout in either
+brcmf_usb_tx_ctlpkt() or brcmf_usb_rx_ctlpkt() leaves ctl_op set,
+so the next command fails before submission. A normal suspend and
+resume does not clear it.
+
+Fall through to clear_bit() after usb_kill_urb() has completed.
+The timed-out request still returns -EIO. A caller that failed to
+acquire the slot still leaves it alone.
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
+@@ -365,5 +365,4 @@
+ 		usb_kill_urb(devinfo->ctl_urb);
+ 		err = -EIO;
+-		goto fail;
+ 	}
+ 	clear_bit(0, &devinfo->ctl_op);
+@@ -411,5 +410,4 @@
+ 		usb_kill_urb(devinfo->ctl_urb);
+ 		err = -EIO;
+-		goto fail;
+ 	}
+ 	clear_bit(0, &devinfo->ctl_op);
