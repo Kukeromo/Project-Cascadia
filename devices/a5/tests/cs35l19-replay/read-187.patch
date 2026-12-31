@@ -1,0 +1,27 @@
+--- a/devices/a5/patches/files/sound/soc/codecs/cs35l19.c
++++ b/devices/a5/patches/files/sound/soc/codecs/cs35l19.c
+@@ -246,12 +246,22 @@
+ static int cs35l19_vol_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+ {
+ 	struct cs35l19 *cs = snd_soc_component_get_drvdata(snd_soc_kcontrol_component(kc));
++	struct soc_mixer_control *mc = (void *)kc->private_value;
++	unsigned int raw, level;
+ 	int ret;
+ 
++	/* The generic SX getter masks a failed component read into a level. */
+ 	mutex_lock(&cs->vol_lock);
+-	ret = snd_soc_get_volsw_sx(kc, uc);
++	ret = regmap_read(cs->regmap, mc->reg, &raw);
+ 	mutex_unlock(&cs->vol_lock);
+-	return ret;
++	if (ret)
++		return ret;
++
++	level = (raw - mc->min) & 0xff;
++	if (level > mc->max)
++		return -ERANGE;
++	uc->value.integer.value[0] = level;
++	return 0;
+ }
+ 
+ static int cs35l19_vol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)

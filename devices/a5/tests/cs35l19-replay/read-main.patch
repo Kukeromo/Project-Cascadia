@@ -1,0 +1,43 @@
+--- a/devices/a5/patches/files/sound/soc/codecs/cs35l19.c
++++ b/devices/a5/patches/files/sound/soc/codecs/cs35l19.c
+@@ -230,9 +230,38 @@
+ /* 0.5 dB steps around 0 dB: 0x34 is -102 dB, 0x00 0 dB, 0x18 +12 dB */
+ static const DECLARE_TLV_DB_SCALE(cs35l19_vol_tlv, -10200, 50, 0);
+ 
++static int cs35l19_vol_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
++{
++	struct cs35l19 *cs = snd_soc_component_get_drvdata(snd_soc_kcontrol_component(kc));
++	struct soc_mixer_control *mc = (void *)kc->private_value;
++	unsigned int raw, level;
++	int ret;
++
++	/* The generic SX getter masks a failed component read into a level. */
++	ret = regmap_read(cs->regmap, mc->reg, &raw);
++	if (ret)
++		return ret;
++
++	level = (raw - mc->min) & 0xff;
++	if (level > mc->max)
++		return -ERANGE;
++	uc->value.integer.value[0] = level;
++	return 0;
++}
++
+ static const struct snd_kcontrol_new cs35l19_controls[] = {
+-	SOC_SINGLE_SX_TLV("Speaker Volume", CS35L19_DIG_VOL, 0, 0x34, 0xe4,
+-			  cs35l19_vol_tlv),
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Speaker Volume",
++		.access = SNDRV_CTL_ELEM_ACCESS_TLV_READ | SNDRV_CTL_ELEM_ACCESS_READWRITE,
++		.tlv.p = cs35l19_vol_tlv,
++		.info = snd_soc_info_volsw_sx,
++		.get = cs35l19_vol_get,
++		.put = snd_soc_put_volsw_sx,
++		.private_value = (unsigned long)&(struct soc_mixer_control) {
++			.reg = CS35L19_DIG_VOL, .rreg = CS35L19_DIG_VOL,
++			.max = 0xe4, .min = 0x34 },
++	},
+ };
+ 
+ static const struct snd_soc_dapm_widget cs35l19_widgets[] = {

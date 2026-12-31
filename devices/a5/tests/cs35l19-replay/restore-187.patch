@@ -1,0 +1,124 @@
+--- a/devices/a5/patches/files/sound/soc/codecs/cs35l19.c
++++ b/devices/a5/patches/files/sound/soc/codecs/cs35l19.c
+@@ -56,6 +56,7 @@
+ #define CS35L19_MAX_REG		0x7f
+ 
+ #define CS35L19_VOL_MUTE	0x19	/* what iOS writes to mute */
++#define CS35L19_VOL_MIN		0x34
+ #define CS35L19_CFG_LEN		20
+ 
+ /* The ADT's speaker-config for P105AP, the same for both amps. */
+@@ -77,6 +78,7 @@
+ 	unsigned int rate_code;
+ 	unsigned int slot;		/* TDM slot index (slots are 32 bits) */
+ 	unsigned int sleep_vol;		/* DIG_VOL across suspend to RAM */
++	bool restore_pending;
+ 	struct mutex vol_lock;		/* DIG_VOL: held while power-up mutes it */
+ };
+ 
+@@ -110,6 +112,12 @@
+ 	unsigned int vol, st1, st2, i;
+ 	int ret;
+ 
++	/* Retry a lost resume write before enabling this amplifier. */
++	if (cs->restore_pending) {
++		ret = regmap_write(map, CS35L19_DIG_VOL, cs->sleep_vol);
++		if (ret)
++			return ret;
++	}
+ 	ret = regmap_read(map, CS35L19_DIG_VOL, &vol);
+ 	if (ret)
+ 		return ret;
+@@ -217,6 +225,8 @@
+ 		cs35l19_alive_start(cs);
+ 		mutex_lock(&cs->vol_lock);
+ 		ret = cs35l19_power_on(cs);
++		if (!ret)
++			cs->restore_pending = false;
+ 		mutex_unlock(&cs->vol_lock);
+ 		if (ret) {
+ 			cs35l19_alive_stop(cs);
+@@ -252,7 +262,12 @@
+ 
+ 	/* The generic SX getter masks a failed component read into a level. */
+ 	mutex_lock(&cs->vol_lock);
+-	ret = regmap_read(cs->regmap, mc->reg, &raw);
++	if (cs->restore_pending) {
++		raw = cs->sleep_vol;
++		ret = 0;
++	} else {
++		ret = regmap_read(cs->regmap, mc->reg, &raw);
++	}
+ 	mutex_unlock(&cs->vol_lock);
+ 	if (ret)
+ 		return ret;
+@@ -271,6 +286,8 @@
+ 
+ 	mutex_lock(&cs->vol_lock);
+ 	ret = snd_soc_put_volsw_sx(kc, uc);
++	if (ret >= 0)
++		cs->restore_pending = false;
+ 	mutex_unlock(&cs->vol_lock);
+ 	return ret;
+ }
+@@ -286,7 +303,7 @@
+ 		.put = cs35l19_vol_put,
+ 		.private_value = (unsigned long)&(struct soc_mixer_control) {
+ 			.reg = CS35L19_DIG_VOL, .rreg = CS35L19_DIG_VOL,
+-			.max = 0xe4, .min = 0x34 },
++			.max = 0xe4, .min = CS35L19_VOL_MIN },
+ 	},
+ };
+ 
+@@ -364,15 +381,39 @@
+ static int cs35l19_suspend(struct snd_soc_component *component)
+ {
+ 	struct cs35l19 *cs = snd_soc_component_get_drvdata(component);
+-
+-	return regmap_read(cs->regmap, CS35L19_DIG_VOL, &cs->sleep_vol);
++	unsigned int vol = CS35L19_VOL_MIN;
++	int ret = 0;
++
++	/* ASoC continues suspend on error. Never reuse an earlier snapshot. */
++	mutex_lock(&cs->vol_lock);
++	if (!cs->restore_pending) {
++		ret = regmap_read(cs->regmap, CS35L19_DIG_VOL, &vol);
++		if (ret)
++			ret = regmap_read(cs->regmap, CS35L19_DIG_VOL, &vol);
++		if (!ret && vol > CS35L19_VOL_MUTE && vol < CS35L19_VOL_MIN)
++			ret = -ERANGE;
++		cs->sleep_vol = ret ? CS35L19_VOL_MIN : vol;
++	}
++	mutex_unlock(&cs->vol_lock);
++	if (ret)
++		dev_warn_ratelimited(cs->dev, "cannot save speaker level (%d), using minimum\n", ret);
++	return ret;
+ }
+ 
+ static int cs35l19_resume(struct snd_soc_component *component)
+ {
+ 	struct cs35l19 *cs = snd_soc_component_get_drvdata(component);
+-
+-	return regmap_write(cs->regmap, CS35L19_DIG_VOL, cs->sleep_vol);
++	int ret;
++
++	mutex_lock(&cs->vol_lock);
++	ret = regmap_write(cs->regmap, CS35L19_DIG_VOL, cs->sleep_vol);
++	if (ret)
++		ret = regmap_write(cs->regmap, CS35L19_DIG_VOL, cs->sleep_vol);
++	cs->restore_pending = !!ret;
++	mutex_unlock(&cs->vol_lock);
++	if (ret)
++		dev_warn_ratelimited(cs->dev, "speaker restore deferred (%d)\n", ret);
++	return ret;
+ }
+ 
+ static const struct snd_soc_component_driver cs35l19_component = {
+@@ -411,6 +452,7 @@
+ 	cs->dev = dev;
+ 	cs->rate_code = 0x49;
+ 	cs->slot = client->addr & 1;
++	cs->sleep_vol = CS35L19_VOL_MIN;
+ 	mutex_init(&cs->vol_lock);
+ 	INIT_DELAYED_WORK(&cs->alive_work, cs35l19_alive);
+ 	i2c_set_clientdata(client, cs);
