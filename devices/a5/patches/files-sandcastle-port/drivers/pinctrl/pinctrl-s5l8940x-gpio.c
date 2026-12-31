@@ -554,7 +554,7 @@ static int apple_s5l8940x_gpio_pinctrl_probe(struct platform_device *pdev)
     if(!pctl->pin_cfgs)
         return -ENOMEM;
     pctl->irqs = devm_kzalloc(&pdev->dev, sizeof(pctl->irqs[0]) * pctl->nirqgrps, GFP_KERNEL);
-    if(!pctl->pins)
+    if(!pctl->irqs)
         return -ENOMEM;
 
     for(i=0; i<pctl->nirqgrps; i++) {
@@ -577,6 +577,8 @@ static int apple_s5l8940x_gpio_pinctrl_probe(struct platform_device *pdev)
 
         pctl->pins[i].number = pctl->pin_base + i;
         pctl->pins[i].name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "%s%d", pctl->pin_prefix, i);
+        if(!pctl->pins[i].name)
+            return -ENOMEM;
         pctl->pins[i].drv_data = pctl;
         pctl->pin_names[i] = pctl->pins[i].name;
         pctl->pin_nums[i] = i;
