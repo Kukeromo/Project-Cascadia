@@ -195,7 +195,7 @@ struct s5l_audio {
 	struct platform_device *card_pdev;
 	struct snd_soc_card card;
 	struct snd_soc_dai_link link;
-	struct snd_soc_dai_link_component cpu, platform, *codecs;
+	struct snd_soc_dai_link_component cpu, platform;
 };
 
 static int s5l_nco_set(struct s5l_audio *a, int n, u32 hz)
@@ -782,22 +782,41 @@ static int s5l_card_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static void s5l_put_codecs(void *data)
+{
+	struct snd_soc_dai_link *l = data;
+	unsigned int i;
+
+	for (i = 0; i < l->num_codecs; i++)
+		of_node_put(l->codecs[i].of_node);
+	l->codecs = NULL;
+	l->num_codecs = 0;
+}
+
 static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 {
 	struct device_node *np = a->dev->of_node;
 	struct snd_soc_dai_link *l = &a->link;
-	int n, i;
+	int n, i, ret;
 
 	n = of_count_phandle_with_args(np, a->v->codecs_prop, NULL);
 	if (n <= 0)
 		return dev_err_probe(a->dev, -EINVAL, "no %s\n", a->v->codecs_prop);
-	a->codecs = devm_kcalloc(a->dev, n, sizeof(*a->codecs), GFP_KERNEL);
-	if (!a->codecs)
+	l->codecs = devm_kcalloc(dev, n, sizeof(*l->codecs), GFP_KERNEL);
+	if (!l->codecs)
 		return -ENOMEM;
 	for (i = 0; i < n; i++) {
-		a->codecs[i].of_node = of_parse_phandle(np, a->v->codecs_prop, i);
-		a->codecs[i].dai_name = a->v->codec_dai;
+		l->codecs[i].of_node = of_parse_phandle(np, a->v->codecs_prop, i);
+		l->codecs[i].dai_name = a->v->codec_dai;
 	}
+
+	/* The child can defer while waiting for the amps. Release its
+	 * references on each failed probe, or after card unregister.
+	 */
+	l->num_codecs = n;
+	ret = devm_add_action_or_reset(dev, s5l_put_codecs, l);
+	if (ret)
+		return ret;
 
 	a->cpu.of_node = np;
 	a->cpu.dai_name = a->v->dai_name;
@@ -806,8 +825,6 @@ static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 	l->stream_name = a->v->stream_name;
 	l->cpus = &a->cpu;
 	l->num_cpus = 1;
-	l->codecs = a->codecs;
-	l->num_codecs = n;
 	l->platforms = &a->platform;
 	l->num_platforms = 1;
 	l->init = a->v->card_init;
@@ -841,15 +858,6 @@ static struct platform_driver s5l_card_driver = {
 static void s5l_card_unregister(void *data)
 {
 	platform_device_unregister(data);
-}
-
-static void s5l_put_codecs(void *data)
-{
-	struct s5l_audio *a = data;
-	unsigned int i;
-
-	for (i = 0; a->codecs && i < a->link.num_codecs; i++)
-		of_node_put(a->codecs[i].of_node);
 }
 
 static int s5l_audio_probe(struct platform_device *pdev)
@@ -941,9 +949,6 @@ static int s5l_audio_probe(struct platform_device *pdev)
 
 	ret = devm_snd_soc_register_component(dev, &s5l_component,
 					      a->v->mca ? &s5l_dai : &s5x_dai, 1);
-	if (ret)
-		return ret;
-	ret = devm_add_action(dev, s5l_put_codecs, a);
 	if (ret)
 		return ret;
 
