@@ -105,6 +105,7 @@ struct apple_sgx_kms {
 	void __iomem *clcd, *clcd_pos;
 	dma_addr_t boot_pa, shown;
 	bool flipped;
+	bool repaint;			/* a screen copy was missed, under ov_lock */
 	/* updates shown by pointing the layer, by copies (debugfs screen) */
 	unsigned long n_pointed, n_copied;
 
@@ -237,8 +238,10 @@ static void sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state
 	ret = apple_sgx_fb_show(kms->sgx, va, fb->pitches[0] / 4, drm_rect_width(&r),
 				drm_rect_height(&r), on.x1, on.y1, rot,
 				sgx_kms_over(kms, state, &r, &over) ? &over : NULL);
-	if (ret)
+	if (ret) {
+		kms->repaint = true;
 		drm_err_ratelimited(fb->dev, "the 2D engine's copy to the screen: %d\n", ret);
+	}
 }
 
 static void sgx_kms_point(struct apple_sgx_kms *kms, dma_addr_t pa)
@@ -279,8 +282,10 @@ static void sgx_kms_to_boot(struct apple_sgx_kms *kms, const struct drm_plane_st
 	all.y1 >>= 16;
 	all.x2 >>= 16;
 	all.y2 >>= 16;
+	kms->repaint = false;
 	sgx_kms_show(kms, state, &all);
-	apple_sgx_blt_sync(kms->sgx);
+	if (apple_sgx_blt_sync(kms->sgx))
+		kms->repaint = true;
 	sgx_kms_point(kms, kms->boot_pa);
 }
 
@@ -304,6 +309,14 @@ static void sgx_kms_update(struct drm_simple_display_pipe *pipe,
 		kms->n_pointed++;
 	} else if (kms->clcd && kms->shown != kms->boot_pa) {
 		sgx_kms_to_boot(kms, state);
+		kms->n_copied++;
+	} else if (kms->repaint) {
+		/* Damage assumes the previous update reached the screen.
+		 * Retry with the current plane. Clear first so another
+		 * failed submission leaves the next update a full one too. */
+		kms->repaint = false;
+		drm_rect_fp_to_int(&clip, &state->src);
+		sgx_kms_show(kms, state, &clip);
 		kms->n_copied++;
 	} else {
 		kms->n_copied++;
