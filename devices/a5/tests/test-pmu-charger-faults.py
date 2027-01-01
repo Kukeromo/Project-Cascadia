@@ -45,6 +45,7 @@ class Faults(unittest.TestCase):
 typedef uint8_t u8;
 #define BIT(n) (1U << (n))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 #define min(a,b) ((a)<(b)?(a):(b))
 #define min_t(t,a,b) min((t)(a),(t)(b))
 #define max_t(t,a,b) ((t)(a)>(t)(b)?(t)(a):(t)(b))
@@ -54,7 +55,9 @@ typedef uint8_t u8;
 #define dev_info(dev,...) dev_warn(dev,__VA_ARGS__)
 #define dev_err(dev,...) dev_warn(dev,__VA_ARGS__)
 struct device {int unused;}; struct regmap {int unused;};
-struct power_supply {int unused;};
+struct power_supply {void *data;};
+#define power_supply_get_drvdata(p) ((p)->data)
+enum power_supply_property {POWER_SUPPLY_PROP_ONLINE=2, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT};
 struct work_struct {int unused;};
 struct delayed_work {struct work_struct work;};
 struct mutex {int held;};
@@ -66,11 +69,13 @@ static void mutex_unlock(struct mutex *m) {assert(m->held);m->held=0;}
 static int writes, reads, fail_write, fail_read, missing, temp_error;
 static int temperature=250, put_count, scheduled;
 static u8 regs[256];
+static int changes, fail_limit;
 static struct power_supply battery;
 static int regmap_write(struct regmap *m,unsigned int r,unsigned int v) {
  (void)m;assert(r==0x3d);writes++;if(fail_write)return -EIO;regs[r]=v;return 0;
 }
 static int regmap_read(struct regmap *m,unsigned int r,unsigned int *v) {
+ if(r==0x3d && fail_limit)return -EIO;
  (void)m;assert(r==0x3d||r==0x0a);reads++;if(fail_read)return -EIO;*v=regs[r];return 0;
 }
 static struct power_supply *power_supply_get_by_name(const char *name) {(void)name;return missing?NULL:&battery;}
@@ -78,7 +83,7 @@ static int power_supply_get_property(struct power_supply *p,int prop,union power
  assert(p==&battery && prop==POWER_SUPPLY_PROP_TEMP);if(temp_error)return -EIO;v->intval=temperature;return 0;
 }
 static void power_supply_put(struct power_supply *p) {assert(p==&battery);put_count++;}
-static void power_supply_changed(struct power_supply *p) {(void)p;}
+static void power_supply_changed(struct power_supply *p) {(void)p;changes++;}
 static void msleep(unsigned int ms) {assert(ms==10);}
 static unsigned int msecs_to_jiffies(unsigned int ms) {return ms;}
 static void schedule_delayed_work(struct delayed_work *w,unsigned int delay) {(void)w;assert(delay==1000);scheduled++;}
@@ -89,7 +94,7 @@ static int max_input_ma=1000;
         fixture += re.search(r'struct pmu_chg \{.*?\n\};', src, re.S).group() + '\n'
         for name in ['pmu_chg_ma_to_code', 'pmu_chg_code_to_ma', 'pmu_chg_write',
                      'pmu_chg_read', 'pmu_chg_sagged', 'pmu_chg_ramp',
-                     'pmu_chg_battery_hot', 'pmu_chg_target', 'pmu_chg_work']:
+                     'pmu_chg_battery_hot', 'pmu_chg_target', 'pmu_chg_work', 'pmu_chg_get']:
             fixture += function(src, name) + '\n'
         fixture += r'''
 int main(int argc,char **argv) {
@@ -117,6 +122,32 @@ int main(int argc,char **argv) {
   missing=1;assert(pmu_chg_target(&c)==2 && c.hot);
   missing=0;temperature=420;assert(pmu_chg_target(&c)==2 && c.hot);
   temperature=390;assert(pmu_chg_target(&c)==0x22 && !c.hot);break;
+ case 7: {
+  /* Report each observed cable edge. Do not advance policy on a partial sample. */
+  struct power_supply usb={.data=&c};
+  union power_supply_propval v;
+  c.psy=&usb;armed=true;
+  pmu_chg_work(&c.work.work);
+  regs[0x3d]=2; /* The source sagged. Preserve the resulting ceiling. */
+  pmu_chg_work(&c.work.work);
+  assert(c.ceiling==0x1a && changes==1);
+  int before=writes;
+  regs[0x0a]=0x03;fail_limit=1;
+  pmu_chg_work(&c.work.work);
+  assert(!pmu_chg_get(&usb,POWER_SUPPLY_PROP_ONLINE,&v) && v.intval==0);
+  assert(changes==2 && c.ceiling==0x1a && writes==before);
+  pmu_chg_work(&c.work.work);assert(changes==2);
+  regs[0x0a]=0x6b;fail_read=1;
+  pmu_chg_work(&c.work.work);
+  assert(!pmu_chg_get(&usb,POWER_SUPPLY_PROP_ONLINE,&v) && v.intval==0 && changes==2);
+  fail_read=0;pmu_chg_work(&c.work.work);
+  assert(!pmu_chg_get(&usb,POWER_SUPPLY_PROP_ONLINE,&v) && v.intval==1 && changes==3);
+  regs[0x0a]=0x23;pmu_chg_work(&c.work.work);
+  assert(changes==4 && writes==before && c.ceiling==0x1a);
+  fail_limit=0;pmu_chg_work(&c.work.work);
+  assert(changes==4 && writes==before && c.ceiling==0xff);
+  break;
+ }
  default:assert(0);
  }
  assert(!c.lock.held);puts("PASS synthetic I/O; no physical cutoff claim");return 0;
@@ -145,6 +176,7 @@ int main(int argc,char **argv) {
     def test_failed_disarm_restore(self): self.case(4)
     def test_disarm_without_status_reads(self): self.case(5)
     def test_error_hysteresis(self): self.case(6)
+    def test_cable_without_limit(self): self.case(7)
 
 
 if __name__ == '__main__':

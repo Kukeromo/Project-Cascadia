@@ -86,7 +86,8 @@ struct pmu_chg {
 	u8 probe_code;			/* 0x3d as iBEC left it */
 	u8 last_written;		/* 0 = nothing written while online */
 	u8 ceiling;			/* after a sag, until unplugged; 0xff = none */
-	bool online;
+	bool vbus;			/* last valid cable reading, for ONLINE */
+	bool online;			/* last complete sample, for the policy */
 	bool was_armed;
 	bool hot;
 	u8 logged_code;			/* last "would set" logged, to say it once */
@@ -234,12 +235,19 @@ static void pmu_chg_work(struct work_struct *w)
 		c->was_armed = false;
 		goto out;
 	}
-	if (pmu_chg_read(c, PMU_STATUS0, &st) || pmu_chg_read(c, PMU_ILIM, &cur))
+	if (pmu_chg_read(c, PMU_STATUS0, &st))
 		goto out;
 	online = st & PMU_STATUS0_VBUS;
-	changed = online != c->online;
-	c->online = online;
-	if (changed) {
+	changed = online != c->vbus;
+	WRITE_ONCE(c->vbus, online);
+
+	/* Report the cable even if the limit read fails. Only a complete
+	 * sample may start a new session or change the sag ceiling.
+	 */
+	if (pmu_chg_read(c, PMU_ILIM, &cur))
+		goto out;
+	if (online != c->online) {
+		c->online = online;
 		/* a source's sag is that source's: a new cable starts afresh */
 		c->ceiling = 0xff;
 		if (online)
@@ -283,7 +291,7 @@ static int pmu_chg_get(struct power_supply *psy, enum power_supply_property psp,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		val->intval = c->online;
+		val->intval = READ_ONCE(c->vbus);
 		return 0;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		val->intval = c->req_ma * 1000;
@@ -352,7 +360,8 @@ static int pmu_chg_probe(struct platform_device *pdev)
 
 	if (pmu_chg_read(c, PMU_ILIM, &c->probe_code) || pmu_chg_read(c, PMU_STATUS0, &st))
 		return -EIO;
-	c->online = st & PMU_STATUS0_VBUS;
+	c->vbus = st & PMU_STATUS0_VBUS;
+	c->online = c->vbus;
 
 	cfg.drv_data = c;
 	cfg.of_node = pdev->dev.of_node;
