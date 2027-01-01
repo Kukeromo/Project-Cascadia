@@ -69,40 +69,96 @@ screen's own then, not turned as for a shadow buffer.
      ret |= plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_X, 0);
      ret |= plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_Y, 0);
      ret |= plane_add_prop(req, drmmode_crtc, DRMMODE_PLANE_CRTC_W,
-@@ -920,6 +928,23 @@
+@@ -920,8 +928,69 @@
      }
  
      drmmode_ConvertToKMode(crtc->scrn, &kmode, &crtc->mode);
-+    /* A turn for the plane: the kernel checks it against the buffer it
-+     * shows, so the CRTC goes off first, then the turn, then the buffer of
-+     * the turned size (the kernel's SetCrtc takes the plane's turn into
-+     * account) */
+-    ret = drmModeSetCrtc(drmmode->fd, drmmode_crtc->mode_crtc->crtc_id,
+-                         fb_id, x, y, output_ids, output_count, &kmode);
++    /* Legacy turns need three separate calls. A failed rotation can
++     * still accept a buffer of the same size, so stop at the first
++     * failure and tell RandR that the turn did not take effect. */
 +    if (drmmode_crtc->rotation_prop_id &&
 +        drmmode_crtc->plane_quarter != drmmode_crtc->plane_quarter_set) {
-+        drmModeSetCrtc(drmmode->fd, drmmode_crtc->mode_crtc->crtc_id,
-+                       0, 0, 0, NULL, 0, NULL);
-+        if (drmModeObjectSetProperty(drmmode->fd, drmmode_crtc->rotation_plane,
-+                                     DRM_MODE_OBJECT_PLANE, drmmode_crtc->rotation_prop_id,
-+                                     drmmode_crtc->rotation_bits[drmmode_crtc->plane_quarter]))
-+            xf86DrvMsg(crtc->scrn->scrnIndex, X_ERROR,
-+                       "failed to turn plane %u: %s\n", drmmode_crtc->rotation_plane,
-+                       strerror(errno));
-+        else
-+            drmmode_crtc->plane_quarter_set = drmmode_crtc->plane_quarter;
++        uint32_t id = drmmode_crtc->mode_crtc->crtc_id;
++        int before = drmmode_crtc->plane_quarter_set;
++        int after = drmmode_crtc->plane_quarter;
++        drmModeCrtcPtr old = NULL;
++        int saved_errno;
++
++        /* Only the single panel has an unambiguous previous connector.
++         * Never bring up a sleeping panel while undoing a failed turn. */
++        if (xf86_config->num_crtc == 1 && xf86_config->num_output == 1 &&
++            output_count == 1 && drmmode_crtc->dpms_mode == DPMSModeOn) {
++            old = drmModeGetCrtc(drmmode->fd, id);
++            if (!old) {
++                free(output_ids);
++                return -1;
++            }
++        }
++        ret = drmModeSetCrtc(drmmode->fd, id, 0, 0, 0, NULL, 0, NULL);
++        if (ret)
++            goto turn_done;
++
++        ret = drmModeObjectSetProperty(drmmode->fd, drmmode_crtc->rotation_plane,
++                                       DRM_MODE_OBJECT_PLANE, drmmode_crtc->rotation_prop_id,
++                                       drmmode_crtc->rotation_bits[after]);
++        if (!ret) {
++            drmmode_crtc->plane_quarter_set = after;
++            ret = drmModeSetCrtc(drmmode->fd, id, fb_id, x, y,
++                                 output_ids, output_count, &kmode);
++        }
++        if (ret) {
++            saved_errno = errno;
++            if (drmmode_crtc->plane_quarter_set != before) {
++                if (drmModeObjectSetProperty(drmmode->fd, drmmode_crtc->rotation_plane,
++                                             DRM_MODE_OBJECT_PLANE, drmmode_crtc->rotation_prop_id,
++                                             drmmode_crtc->rotation_bits[before]))
++                    xf86DrvMsg(crtc->scrn->scrnIndex, X_ERROR,
++                               "failed to restore plane rotation: %s\n", strerror(errno));
++                else
++                    drmmode_crtc->plane_quarter_set = before;
++            }
++            if (old && old->mode_valid && old->buffer_id &&
++                drmmode_crtc->plane_quarter_set == before &&
++                drmModeSetCrtc(drmmode->fd, id, old->buffer_id, old->x, old->y,
++                               output_ids, output_count, &old->mode))
++                xf86DrvMsg(crtc->scrn->scrnIndex, X_ERROR,
++                           "failed to restore scanout: %s\n", strerror(errno));
++            errno = saved_errno;
++        }
++ turn_done:
++        if (old)
++            drmModeFreeCrtc(old);
++        if (ret) {
++            free(output_ids);
++            return ret;
++        }
++    } else {
++        ret = drmModeSetCrtc(drmmode->fd, drmmode_crtc->mode_crtc->crtc_id,
++                             fb_id, x, y, output_ids, output_count, &kmode);
 +    }
-     ret = drmModeSetCrtc(drmmode->fd, drmmode_crtc->mode_crtc->crtc_id,
-                          fb_id, x, y, output_ids, output_count, &kmode);
- 
-@@ -1556,7 +1581,7 @@
+
+     drmmode_set_ctm(crtc, ctm);
+
+@@ -1556,7 +1625,15 @@
      xf86CrtcConfigPtr xf86_config = XF86_CRTC_CONFIG_PTR(crtc->scrn);
      drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
      drmmode_ptr drmmode = drmmode_crtc->drmmode;
 -    int saved_x, saved_y;
 +    int saved_x, saved_y, saved_quarter;
++    xf86DriverTransforms saved_flags = crtc->driverIsPerformingTransform;
++    Bool saved_use = crtc->transform_in_use;
++    PictTransform saved_to_fb = crtc->crtc_to_framebuffer;
++    struct pict_f_transform saved_fwd = crtc->f_crtc_to_framebuffer;
++    struct pict_f_transform saved_inv = crtc->f_framebuffer_to_crtc;
++    BoxRec saved_bounds = crtc->bounds;
++    Bool direct = drmmode_crtc->rotation_prop_id && !crtc->transformPresent &&
++                  !crtc->rotatedData && !crtc->rotatedPixmap && !crtc->filter && !crtc->params;
      Rotation saved_rotation;
      DisplayModeRec saved_mode;
      Bool ret = TRUE;
-@@ -1567,6 +1592,7 @@
+@@ -1567,6 +1644,7 @@
      saved_x = crtc->x;
      saved_y = crtc->y;
      saved_rotation = crtc->rotation;
@@ -110,7 +166,7 @@ screen's own then, not turned as for a shadow buffer.
  
      if (mode) {
          crtc->mode = *mode;
-@@ -1574,6 +1600,20 @@
+@@ -1574,7 +1652,22 @@
          crtc->y = y;
          crtc->rotation = rotation;
  
@@ -129,21 +185,30 @@ screen's own then, not turned as for a shadow buffer.
 +        }
 +
          if (!xf86CrtcRotate(crtc)) {
++            ret = FALSE;
              goto done;
          }
-@@ -1626,6 +1666,11 @@
+
+@@ -1626,6 +1719,18 @@
          crtc->y = saved_y;
          crtc->rotation = saved_rotation;
          crtc->mode = saved_mode;
 +        drmmode_crtc->plane_quarter = saved_quarter;
-+        if (saved_quarter)
-+            crtc->driverIsPerformingTransform |= XF86DriverTransformOutput;
-+        else
-+            crtc->driverIsPerformingTransform &= ~XF86DriverTransformOutput;
++        crtc->driverIsPerformingTransform = saved_flags;
++        /* xf86CrtcRotate already updated the mapping. Preserve plain
++         * hardware turns without taking ownership of filters or shadows. */
++        if (direct && !crtc->rotatedData && !crtc->rotatedPixmap &&
++            !crtc->filter && !crtc->params) {
++            crtc->transform_in_use = saved_use;
++            crtc->crtc_to_framebuffer = saved_to_fb;
++            crtc->f_crtc_to_framebuffer = saved_fwd;
++            crtc->f_framebuffer_to_crtc = saved_inv;
++            crtc->bounds = saved_bounds;
++        }
      } else
          crtc->active = TRUE;
  
-@@ -2167,8 +2212,95 @@
+@@ -2167,8 +2272,95 @@
  
      return TRUE;
  }
@@ -239,7 +304,7 @@ screen's own then, not turned as for a shadow buffer.
  drmmode_crtc_create_planes(xf86CrtcPtr crtc, int num)
  {
      drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
-@@ -2393,6 +2525,7 @@
+@@ -2393,6 +2585,7 @@
                               DRMMODE_CRTC__COUNT, props);
      drmModeFreeObjectProperties(props);
      drmmode_crtc_create_planes(crtc, num);

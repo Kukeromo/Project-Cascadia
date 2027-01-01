@@ -5,7 +5,7 @@
 # picture itself (apple-sgx's copy onto the screen) instead of a shadow
 # buffer turned by glamor every frame.  Alpine's APKBUILD and patches for
 # the iPad's release (ALPINE=3.24) from aports, the patch added, pkgrel +
-# 103 (one more each time the patch changes, so that apk takes it over the
+# 104 (one more each time the patch changes, so that apk takes it over the
 # one installed); built by abuild in docker for armhf
 # (linux/arm/v6, the iPad's userland) into build/xorg-server/ -- the whole
 # server under emulation, tens of minutes.  "install": xorg-server and
@@ -34,7 +34,7 @@ python3 - "$OUT/src/APKBUILD" <<'PY'
 import re, sys
 p = sys.argv[1]
 s = open(p).read()
-s = re.sub(r"^pkgrel=(\d+)$", lambda m: "pkgrel=%d" % (int(m.group(1)) + 103), s, flags=re.M)
+s = re.sub(r"^pkgrel=(\d+)$", lambda m: "pkgrel=%d" % (int(m.group(1)) + 104), s, flags=re.M)
 # fewer jobs: the LTO links of Xorg, Xvfb, Xnest and Xephyr at once, 15
 # lto1 each (-flto=auto), ran docker's 8 GB out -- two LTO threads a link,
 # eight jobs (XORG_JOBS)
